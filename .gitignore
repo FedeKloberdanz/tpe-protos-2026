@@ -1,0 +1,15 @@
+# Compilación
+*.o
+*.out
+*.a
+*.so
+bin/
+build/
+socks5d
+socks5ctl
+*_test
+
+# Logs y temporales
+*.log
+*.tar.gz
+.DS_Store
