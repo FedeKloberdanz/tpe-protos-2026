@@ -1,132 +1,191 @@
 /**
- * socks5nio.c  - controla el flujo de un proxy SOCKSv5 (sockets no bloqueantes)
+ * socks5nio.c - controla el flujo de un proxy SOCKSv5 (sockets no bloqueantes)
  */
-#include<stdio.h>
-#include <stdlib.h>  // malloc
-#include <string.h>  // memset
-#include <assert.h>  // assert
 #include <errno.h>
-#include <time.h>
-#include <unistd.h>  // close
-#include <pthread.h>
+#include <netdb.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <unistd.h>
 
-#include <arpa/inet.h>
-
-#include "hello.h"
-#include "request.h"
+#include "auth.h"
 #include "buffer.h"
-
-#include "stm.h"
+#include "hello.h"
+#include "netutils.h"
 #include "socks5nio.h"
-#include"netutils.h"
+#include "stm.h"
+#include "users.h"
 
-#define N(x) (sizeof(x)/sizeof((x)[0]))
+#define N(x) (sizeof(x) / sizeof((x)[0]))
 
+#define SOCKS5_BUFFER_SIZE 4096
 
-/** maquina de estados general */
+/** Maquina de estados general SOCKSv5 (Hito 2: HELLO + AUTH) */
 enum socks_v5state {
     /**
-     * recibe el mensaje `hello` del cliente, y lo procesa
-     *
-     * Intereses:
-     *     - OP_READ sobre client_fd
-     *
-     * Transiciones:
-     *   - HELLO_READ  mientras el mensaje no esté completo
-     *   - HELLO_WRITE cuando está completo
-     *   - ERROR       ante cualquier error (IO/parseo)
+     * Recibe el saludo `hello` del cliente (RFC 1928) y lo procesa.
+     * Intereses: OP_READ sobre client_fd.
      */
-    HELLO_READ,
+    HELLO_READ = 0,
 
     /**
-     * envía la respuesta del `hello' al cliente.
-     *
-     * Intereses:
-     *     - OP_WRITE sobre client_fd
-     *
-     * Transiciones:
-     *   - HELLO_WRITE  mientras queden bytes por enviar
-     *   - REQUEST_READ cuando se enviaron todos los bytes
-     *   - ERROR        ante cualquier error (IO/parseo)
+     * Envía la respuesta de selección de método al cliente.
+     * Intereses: OP_WRITE sobre client_fd.
      */
     HELLO_WRITE,
 
-…
+    /**
+     * Recibe credenciales usuario/contraseña (RFC 1929) y las valida.
+     * Intereses: OP_READ sobre client_fd.
+     */
+    AUTH_READ,
 
-    // estados terminales
+    /**
+     * Envía la respuesta de autenticación RFC 1929 al cliente.
+     * Intereses: OP_WRITE sobre client_fd.
+     */
+    AUTH_WRITE,
+
+    // Estados terminales
     DONE,
     ERROR,
 };
 
 ////////////////////////////////////////////////////////////////////
-// Definición de variables para cada estado
+// Definición de variables por estado
 
-/** usado por HELLO_READ, HELLO_WRITE */
+/** Usado por HELLO_READ y HELLO_WRITE */
 struct hello_st {
-    /** buffer utilizado para I/O */
-    buffer               *rb, *wb;
-    struct hello_parser   parser;
-    /** el método de autenticación seleccionado */
-    uint8_t               method;
-} ;
-
-…
-
-/*
- * Si bien cada estado tiene su propio struct que le da un alcance
- * acotado, disponemos de la siguiente estructura para hacer una única
- * alocación cuando recibimos la conexión.
- *
- * Se utiliza un contador de referencias (references) para saber cuando debemos
- * liberarlo finalmente, y un pool para reusar alocaciones previas.
- */
-struct socks5 {
-…
-    /** maquinas de estados */
-    struct state_machine          stm;
-
-    /** estados para el client_fd */
-    union {
-        struct hello_st           hello;
-        struct request_st         request;
-        struct copy               copy;
-    } client;
-    /** estados para el origin_fd */
-    union {
-        struct connecting         conn;
-        struct copy               copy;
-    } orig;
-…
+    buffer              *rb, *wb;
+    struct hello_parser  parser;
+    uint8_t              method;
 };
 
+/** Usado por AUTH_READ y AUTH_WRITE */
+struct auth_st {
+    buffer             *rb, *wb;
+    struct auth_parser  parser;
+    uint8_t             status;
+};
 
-/** realmente destruye */
-static void
-socks5_destroy_(struct socks5* s) {
-    if(s->origin_resolution != NULL) {
-        freeaddrinfo(s->origin_resolution);
-        s->origin_resolution = 0;
+/*
+ * Estructura principal de una conexión SOCKSv5.
+ * Se reutiliza mediante un pool para evitar malloc/free por cada cliente.
+ */
+struct socks5 {
+    /** Información del cliente */
+    struct sockaddr_storage client_addr;
+    socklen_t               client_addr_len;
+    int                     client_fd;
+
+    /** Información del origen (preparada para Hito 3) */
+    struct sockaddr_storage origin_addr;
+    socklen_t               origin_addr_len;
+    int                     origin_fd;
+    struct addrinfo        *origin_resolution;
+
+    /** Máquina de estados */
+    struct state_machine stm;
+
+    /** Estado por fase del cliente */
+    union {
+        struct hello_st hello;
+        struct auth_st  auth;
+    } client;
+
+    /** Buffers de I/O */
+    uint8_t raw_buff_a[SOCKS5_BUFFER_SIZE];
+    uint8_t raw_buff_b[SOCKS5_BUFFER_SIZE];
+    buffer  read_buffer;
+    buffer  write_buffer;
+
+    /** Identidad autenticada */
+    bool authenticated;
+    char username[USERS_MAX_LEN + 1];
+
+    /** Conteo de referencias (1 por fd registrado) y enlace de pool */
+    unsigned       references;
+    struct socks5 *next;
+};
+
+////////////////////////////////////////////////////////////////////
+// Pool de objetos `struct socks5`
+
+static const unsigned max_pool  = 50;
+static unsigned       pool_size = 0;
+static struct socks5 *pool      = NULL;
+
+static const struct state_definition client_statbl[ERROR + 1];
+
+static struct socks5 *
+socks5_new(const int client_fd) {
+    struct socks5 *ret;
+
+    if (pool == NULL) {
+        ret = malloc(sizeof(*ret));
+    } else {
+        ret  = pool;
+        pool = pool->next;
+        pool_size--;
     }
+
+    if (ret == NULL) {
+        return NULL;
+    }
+
+    memset(ret, 0, sizeof(*ret));
+
+    ret->client_fd         = client_fd;
+    ret->origin_fd         = -1;
+    ret->origin_resolution = NULL;
+    ret->references        = 1;
+
+    ret->stm.initial   = HELLO_READ;
+    ret->stm.max_state = ERROR;
+    ret->stm.states    = client_statbl;
+    stm_init(&ret->stm);
+
+    buffer_init(&ret->read_buffer, N(ret->raw_buff_a), ret->raw_buff_a);
+    buffer_init(&ret->write_buffer, N(ret->raw_buff_b), ret->raw_buff_b);
+
+    return ret;
+}
+
+static void
+socks5_cleanup_fields(struct socks5 *s) {
+    if (s->origin_resolution != NULL) {
+        freeaddrinfo(s->origin_resolution);
+        s->origin_resolution = NULL;
+    }
+    memset(s->username, 0, sizeof(s->username));
+    s->authenticated = false;
+}
+
+/** Realmente libera la memoria del objeto */
+static void
+socks5_destroy_(struct socks5 *s) {
+    socks5_cleanup_fields(s);
     free(s);
 }
 
 /**
- * destruye un  `struct socks5', tiene en cuenta las referencias
- * y el pool de objetos.
+ * Destruye un `struct socks5`, teniendo en cuenta las referencias y el pool.
  */
 static void
 socks5_destroy(struct socks5 *s) {
-    if(s == NULL) {
-        // nada para hacer
-    } else if(s->references == 1) {
-        if(s != NULL) {
-            if(pool_size < max_pool) {
-                s->next = pool;
-                pool    = s;
-                pool_size++;
-            } else {
-                socks5_destroy_(s);
-            }
+    if (s == NULL) {
+        return;
+    }
+    if (s->references <= 1) {
+        socks5_cleanup_fields(s);
+        if (pool_size < max_pool) {
+            s->next = pool;
+            pool    = s;
+            pool_size++;
+        } else {
+            free(s);
         }
     } else {
         s->references -= 1;
@@ -136,203 +195,406 @@ socks5_destroy(struct socks5 *s) {
 void
 socksv5_pool_destroy(void) {
     struct socks5 *next, *s;
-    for(s = pool; s != NULL ; s = next) {
+    for (s = pool; s != NULL; s = next) {
         next = s->next;
-        free(s);
+        socks5_destroy_(s);
     }
+    pool      = NULL;
+    pool_size = 0;
 }
 
-/** obtiene el struct (socks5 *) desde la llave de selección  */
-#define ATTACHMENT(key) ( (struct socks5 *)(key)->data)
+/** Obtiene el struct (socks5 *) desde la llave de selección */
+#define ATTACHMENT(key) ((struct socks5 *)(key)->data)
 
-/* declaración forward de los handlers de selección de una conexión
- * establecida entre un cliente y el proxy.
- */
-static void socksv5_read   (struct selector_key *key);
-static void socksv5_write  (struct selector_key *key);
-static void socksv5_block  (struct selector_key *key);
-static void socksv5_close  (struct selector_key *key);
+////////////////////////////////////////////////////////////////////
+// Handlers de selección
+
+static void socksv5_read(struct selector_key *key);
+static void socksv5_write(struct selector_key *key);
+static void socksv5_block(struct selector_key *key);
+static void socksv5_close(struct selector_key *key);
+
 static const struct fd_handler socks5_handler = {
-    .handle_read   = socksv5_read,
-    .handle_write  = socksv5_write,
-    .handle_close  = socksv5_close,
-    .handle_block  = socksv5_block,
+    .handle_read  = socksv5_read,
+    .handle_write = socksv5_write,
+    .handle_close = socksv5_close,
+    .handle_block = socksv5_block,
 };
 
-/** Intenta aceptar la nueva conexión entrante*/
+/** Intenta aceptar una nueva conexión entrante */
 void
 socksv5_passive_accept(struct selector_key *key) {
-    struct sockaddr_storage       client_addr;
-    socklen_t                     client_addr_len = sizeof(client_addr);
-    struct socks5                *state           = NULL;
+    struct sockaddr_storage client_addr;
+    socklen_t               client_addr_len = sizeof(client_addr);
+    struct socks5          *state           = NULL;
 
-    const int client = accept(key->fd, (struct sockaddr*) &client_addr,
-                                                          &client_addr_len);
-    if(client == -1) {
+    const int client = accept(key->fd, (struct sockaddr *)&client_addr, &client_addr_len);
+    if (client == -1) {
         goto fail;
     }
-    if(selector_fd_set_nio(client) == -1) {
+    if (selector_fd_set_nio(client) == -1) {
         goto fail;
     }
     state = socks5_new(client);
-    if(state == NULL) {
-        // sin un estado, nos es imposible manejaro.
-        // tal vez deberiamos apagar accept() hasta que detectemos
-        // que se liberó alguna conexión.
+    if (state == NULL) {
         goto fail;
     }
     memcpy(&state->client_addr, &client_addr, client_addr_len);
     state->client_addr_len = client_addr_len;
 
-    if(SELECTOR_SUCCESS != selector_register(key->s, client, &socks5_handler,
-                                              OP_READ, state)) {
+    if (SELECTOR_SUCCESS != selector_register(key->s, client, &socks5_handler, OP_READ, state)) {
         goto fail;
     }
-    return ;
+    return;
+
 fail:
-    if(client != -1) {
+    if (client != -1) {
         close(client);
     }
     socks5_destroy(state);
 }
 
-////////////////////////////////////////////////////////////////////////////////
-// HELLO
-////////////////////////////////////////////////////////////////////////////////
+////////////////////////////////////////////////////////////////////
+// HELLO (RFC 1928)
 
-/** callback del parser utilizado en `read_hello' */
+/**
+ * Callback de selección de método:
+ * - Si el cliente ofrece 0x02 (USERNAME/PASSWORD), se selecciona 0x02 siempre
+ *   (incluso si users_count() == 0, para fallar en AUTH y evitar que borrar
+ *   el último usuario en runtime deje el proxy abierto).
+ * - Se acepta 0x00 únicamente cuando nunca se cargaron usuarios y el cliente
+ *   no ofreció 0x02.
+ */
 static void
 on_hello_method(struct hello_parser *p, const uint8_t method) {
-    uint8_t *selected  = p->data;
+    uint8_t *selected = p->data;
 
-    if(SOCKS_HELLO_NOAUTHENTICATION_REQUIRED == method) {
-       *selected = method;
+    if (SOCKS_HELLO_USERNAME_PASSWORD == method) {
+        *selected = SOCKS_HELLO_USERNAME_PASSWORD;
+    } else if (SOCKS_HELLO_NOAUTHENTICATION_REQUIRED == method
+               && *selected == SOCKS_HELLO_NO_ACCEPTABLE_METHODS
+               && !users_auth_required()) {
+        *selected = SOCKS_HELLO_NOAUTHENTICATION_REQUIRED;
     }
 }
 
-/** inicializa las variables de los estados HELLO_… */
 static void
 hello_read_init(const unsigned state, struct selector_key *key) {
+    (void)state;
     struct hello_st *d = &ATTACHMENT(key)->client.hello;
 
-    d->rb                              = &(ATTACHMENT(key)->read_buffer);
-    d->wb                              = &(ATTACHMENT(key)->write_buffer);
+    d->rb                              = &ATTACHMENT(key)->read_buffer;
+    d->wb                              = &ATTACHMENT(key)->write_buffer;
+    d->method                          = SOCKS_HELLO_NO_ACCEPTABLE_METHODS;
     d->parser.data                     = &d->method;
-    d->parser.on_authentication_method = on_hello_method, hello_parser_init(
-            &d->parser);
+    d->parser.on_authentication_method = on_hello_method;
+    hello_parser_init(&d->parser);
+}
+
+static void
+hello_read_close(const unsigned state, struct selector_key *key) {
+    (void)state;
+    hello_parser_close(&ATTACHMENT(key)->client.hello.parser);
 }
 
 static unsigned
-hello_process(const struct hello_st* d);
+hello_process(const struct hello_st *d) {
+    if (-1 == hello_marshall(d->wb, d->method)) {
+        return ERROR;
+    }
+    return HELLO_WRITE;
+}
 
-/** lee todos los bytes del mensaje de tipo `hello' y inicia su proceso */
 static unsigned
 hello_read(struct selector_key *key) {
-    struct hello_st *d = &ATTACHMENT(key)->client.hello;
-    unsigned  ret      = HELLO_READ;
-        bool  error    = false;
-     uint8_t *ptr;
-      size_t  count;
-     ssize_t  n;
+    struct hello_st *d     = &ATTACHMENT(key)->client.hello;
+    unsigned         ret   = HELLO_READ;
+    bool             error = false;
+    size_t           count;
+    uint8_t         *ptr = buffer_write_ptr(d->rb, &count);
+    ssize_t          n   = recv(key->fd, ptr, count, 0);
 
-    ptr = buffer_write_ptr(d->rb, &count);
-    n = recv(key->fd, ptr, count, 0);
-    if(n > 0) {
+    if (n > 0) {
         buffer_write_adv(d->rb, n);
         const enum hello_state st = hello_consume(d->rb, &d->parser, &error);
-        if(hello_is_done(st, 0)) {
-            if(SELECTOR_SUCCESS == selector_set_interest_key(key, OP_WRITE)) {
+        if (hello_is_done(st, &error)) {
+            if (error) {
+                ret = ERROR;
+            } else if (SELECTOR_SUCCESS == selector_set_interest_key(key, OP_WRITE)) {
                 ret = hello_process(d);
             } else {
                 ret = ERROR;
             }
         }
-    } else {
+    } else if (n == 0) {
         ret = ERROR;
+    } else {
+        if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
+            ret = HELLO_READ;
+        } else {
+            ret = ERROR;
+        }
     }
 
     return error ? ERROR : ret;
 }
 
-/** procesamiento del mensaje `hello' */
 static unsigned
-hello_process(const struct hello_st* d) {
-    unsigned ret = HELLO_WRITE;
+hello_write(struct selector_key *key) {
+    struct hello_st *d   = &ATTACHMENT(key)->client.hello;
+    unsigned         ret = HELLO_WRITE;
+    size_t           count;
+    uint8_t         *ptr = buffer_read_ptr(d->wb, &count);
+    ssize_t          n   = send(key->fd, ptr, count, MSG_NOSIGNAL);
 
-    uint8_t m = d->method;
-    const uint8_t r = (m == SOCKS_HELLO_NO_ACCEPTABLE_METHODS) ? 0xFF : 0x00;
-    if (-1 == hello_marshall(d->wb, r)) {
-        ret  = ERROR;
+    if (n > 0) {
+        buffer_read_adv(d->wb, n);
+        if (!buffer_can_read(d->wb)) {
+            if (d->method == SOCKS_HELLO_USERNAME_PASSWORD) {
+                if (SELECTOR_SUCCESS == selector_set_interest_key(key, OP_READ)) {
+                    ret = AUTH_READ;
+                } else {
+                    ret = ERROR;
+                }
+            } else {
+                // 0xFF (sin método aceptable) ya enviado, o 0x00 (placeholder Hito 2)
+                ret = DONE;
+            }
+        }
+    } else if (n == 0) {
+        ret = ERROR;
+    } else {
+        if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
+            ret = HELLO_WRITE;
+        } else {
+            ret = ERROR;
+        }
     }
-    if (SOCKS_HELLO_NO_ACCEPTABLE_METHODS == m) {
-        ret  = ERROR;
-    }
+
     return ret;
 }
 
-/** definición de handlers para cada estado */
+////////////////////////////////////////////////////////////////////
+// AUTH (RFC 1929)
+
+static void
+auth_read_init(const unsigned state, struct selector_key *key) {
+    (void)state;
+    struct auth_st *d = &ATTACHMENT(key)->client.auth;
+
+    d->rb     = &ATTACHMENT(key)->read_buffer;
+    d->wb     = &ATTACHMENT(key)->write_buffer;
+    d->status = SOCKS_AUTH_FAILURE;
+    auth_parser_init(&d->parser);
+}
+
+static void
+auth_read_close(const unsigned state, struct selector_key *key) {
+    (void)state;
+    auth_parser_close(&ATTACHMENT(key)->client.auth.parser);
+}
+
+static unsigned
+auth_process(struct selector_key *key) {
+    struct socks5  *s = ATTACHMENT(key);
+    struct auth_st *d = &s->client.auth;
+
+    const bool no_embedded_nul =
+        (strlen(d->parser.uname) == d->parser.ulen) &&
+        (strlen(d->parser.passwd) == d->parser.plen);
+
+    if (no_embedded_nul && users_validate(d->parser.uname, d->parser.passwd)) {
+        d->status        = SOCKS_AUTH_SUCCESS;
+        s->authenticated = true;
+        memcpy(s->username, d->parser.uname, d->parser.ulen + 1);
+    } else {
+        d->status = SOCKS_AUTH_FAILURE;
+    }
+
+    if (-1 == auth_marshall(d->wb, d->status)) {
+        return ERROR;
+    }
+    return AUTH_WRITE;
+}
+
+static unsigned
+auth_read(struct selector_key *key) {
+    struct auth_st *d     = &ATTACHMENT(key)->client.auth;
+    unsigned        ret   = AUTH_READ;
+    bool            error = false;
+
+    // Si ya hay bytes en read_buffer (pipelining tras HELLO), consumirlos primero
+    if (!buffer_can_read(d->rb)) {
+        size_t   count;
+        uint8_t *ptr = buffer_write_ptr(d->rb, &count);
+        ssize_t  n   = recv(key->fd, ptr, count, 0);
+
+        if (n > 0) {
+            buffer_write_adv(d->rb, n);
+        } else if (n == 0) {
+            return ERROR;
+        } else {
+            if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
+                return AUTH_READ;
+            }
+            return ERROR;
+        }
+    }
+
+    const enum auth_state st = auth_consume(d->rb, &d->parser, &error);
+    if (auth_is_done(st, &error)) {
+        if (error) {
+            ret = ERROR;
+        } else if (SELECTOR_SUCCESS == selector_set_interest_key(key, OP_WRITE)) {
+            ret = auth_process(key);
+        } else {
+            ret = ERROR;
+        }
+    }
+
+    return error ? ERROR : ret;
+}
+
+static unsigned
+auth_write(struct selector_key *key) {
+    struct auth_st *d   = &ATTACHMENT(key)->client.auth;
+    unsigned        ret = AUTH_WRITE;
+    size_t          count;
+    uint8_t        *ptr = buffer_read_ptr(d->wb, &count);
+    ssize_t         n   = send(key->fd, ptr, count, MSG_NOSIGNAL);
+
+    if (n > 0) {
+        buffer_read_adv(d->wb, n);
+        if (!buffer_can_read(d->wb)) {
+            // Tanto en éxito (placeholder hasta Hito 3) como en fallo (!= 0x00),
+            // tras enviar los 2 bytes de respuesta se pasa a DONE.
+            ret = DONE;
+        }
+    } else if (n == 0) {
+        ret = ERROR;
+    } else {
+        if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
+            ret = AUTH_WRITE;
+        } else {
+            ret = ERROR;
+        }
+    }
+
+    return ret;
+}
+
+////////////////////////////////////////////////////////////////////
+// Tabla de estados de la STM
+
 static const struct state_definition client_statbl[] = {
     {
-        .state            = HELLO_READ,
-        .on_arrival       = hello_read_init,
-        .on_departure     = hello_read_close,
-        .on_read_ready    = hello_read,
+        .state         = HELLO_READ,
+        .on_arrival    = hello_read_init,
+        .on_departure  = hello_read_close,
+        .on_read_ready = hello_read,
     },
-…
+    {
+        .state          = HELLO_WRITE,
+        .on_write_ready = hello_write,
+    },
+    {
+        .state         = AUTH_READ,
+        .on_arrival    = auth_read_init,
+        .on_departure  = auth_read_close,
+        .on_read_ready = auth_read,
+    },
+    {
+        .state          = AUTH_WRITE,
+        .on_write_ready = auth_write,
+    },
+    {
+        .state = DONE,
+    },
+    {
+        .state = ERROR,
+    },
+};
 
-///////////////////////////////////////////////////////////////////////////////
-// Handlers top level de la conexión pasiva.
-// son los que emiten los eventos a la maquina de estados.
-static void
-socksv5_done(struct selector_key* key);
+////////////////////////////////////////////////////////////////////
+// Handlers top-level de la conexión
+
+static void socksv5_done(struct selector_key *key);
 
 static void
 socksv5_read(struct selector_key *key) {
-    struct state_machine *stm   = &ATTACHMENT(key)->stm;
-    const enum socks_v5state st = stm_handler_read(stm, key);
+    struct state_machine    *stm = &ATTACHMENT(key)->stm;
+    const enum socks_v5state st  = stm_handler_read(stm, key);
 
-    if(ERROR == st || DONE == st) {
+    if (ERROR == st || DONE == st) {
         socksv5_done(key);
     }
 }
 
 static void
 socksv5_write(struct selector_key *key) {
-    struct state_machine *stm   = &ATTACHMENT(key)->stm;
-    const enum socks_v5state st = stm_handler_write(stm, key);
+    struct socks5        *s   = ATTACHMENT(key);
+    struct state_machine *stm = &s->stm;
+    enum socks_v5state    st  = stm_handler_write(stm, key);
 
-    if(ERROR == st || DONE == st) {
+    // Si al transicionar HELLO_WRITE -> AUTH_READ ya hay bytes en read_buffer
+    // (pipelining), consumirlos directamente sin bloquear esperando OP_READ.
+    if (AUTH_READ == st && buffer_can_read(&s->read_buffer)) {
+        st = stm_handler_read(stm, key);
+    }
+
+    if (ERROR == st || DONE == st) {
         socksv5_done(key);
     }
 }
 
 static void
 socksv5_block(struct selector_key *key) {
-    struct state_machine *stm   = &ATTACHMENT(key)->stm;
-    const enum socks_v5state st = stm_handler_block(stm, key);
+    struct state_machine    *stm = &ATTACHMENT(key)->stm;
+    const enum socks_v5state st  = stm_handler_block(stm, key);
 
-    if(ERROR == st || DONE == st) {
+    if (ERROR == st || DONE == st) {
         socksv5_done(key);
     }
 }
 
 static void
 socksv5_close(struct selector_key *key) {
-    socks5_destroy(ATTACHMENT(key));
+    struct socks5 *s = ATTACHMENT(key);
+    if (s == NULL) {
+        return;
+    }
+
+    if (key->fd == s->client_fd) {
+        s->client_fd = -1;
+    } else if (key->fd == s->origin_fd) {
+        s->origin_fd = -1;
+    }
+
+    close(key->fd);
+
+    if (s->references <= 1) {
+        stm_handler_close(&s->stm, key);
+    }
+    socks5_destroy(s);
 }
 
 static void
-socksv5_done(struct selector_key* key) {
+socksv5_done(struct selector_key *key) {
+    struct socks5 *s = ATTACHMENT(key);
+    if (s == NULL) {
+        return;
+    }
+
     const int fds[] = {
-        ATTACHMENT(key)->client_fd,
-        ATTACHMENT(key)->origin_fd,
+        s->client_fd,
+        s->origin_fd,
     };
-    for(unsigned i = 0; i < N(fds); i++) {
-        if(fds[i] != -1) {
-            if(SELECTOR_SUCCESS != selector_unregister_fd(key->s, fds[i])) {
-                abort();
-            }
-            close(fds[i]);
+
+    for (unsigned i = 0; i < N(fds); i++) {
+        if (fds[i] != -1) {
+            // socksv5_close() cierra el descriptor al desregistrarse;
+            // no cerrar nuevamente aquí para evitar double-close y no llamar a abort().
+            selector_unregister_fd(key->s, fds[i]);
         }
     }
 }
