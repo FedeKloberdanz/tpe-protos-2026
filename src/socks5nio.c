@@ -3,6 +3,7 @@
  */
 #include <errno.h>
 #include <netdb.h>
+#include <netinet/in.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -12,17 +13,20 @@
 
 #include "auth.h"
 #include "buffer.h"
+#include "config.h"
 #include "hello.h"
+#include "logger.h"
+#include "metrics.h"
 #include "netutils.h"
+#include "request.h"
+#include "resolver.h"
 #include "socks5nio.h"
 #include "stm.h"
 #include "users.h"
 
 #define N(x) (sizeof(x) / sizeof((x)[0]))
 
-#define SOCKS5_BUFFER_SIZE 4096
-
-/** Maquina de estados general SOCKSv5 (Hito 2: HELLO + AUTH) */
+/** Maquina de estados general SOCKSv5 */
 enum socks_v5state {
     /**
      * Recibe el saludo `hello` del cliente (RFC 1928) y lo procesa.
@@ -48,6 +52,36 @@ enum socks_v5state {
      */
     AUTH_WRITE,
 
+    /**
+     * Recibe el request SOCKSv5 (consumiendo primero lo ya bufereado).
+     * Intereses: OP_READ sobre client_fd.
+     */
+    REQUEST_READ,
+
+    /**
+     * Espera la resolución DNS (hilo detached + selector_notify_block).
+     * Intereses: OP_NOOP sobre client_fd. Evento: handle_block en client_fd.
+     */
+    REQUEST_RESOLV,
+
+    /**
+     * Espera que termine el connect() no bloqueante al origen.
+     * Intereses: OP_NOOP sobre client_fd, OP_WRITE sobre origin_fd.
+     */
+    REQUEST_CONNECTING,
+
+    /**
+     * Envía la respuesta al request.
+     * Intereses: OP_WRITE sobre client_fd, OP_NOOP sobre origin_fd.
+     */
+    REQUEST_WRITE,
+
+    /**
+     * Copia bidireccional cliente <-> origen con backpressure y half-close.
+     * Intereses: calculados en cada evento según buffers y `duplex`.
+     */
+    COPY,
+
     // Estados terminales
     DONE,
     ERROR,
@@ -70,6 +104,27 @@ struct auth_st {
     uint8_t             status;
 };
 
+/** Usado por REQUEST_READ */
+struct request_st {
+    buffer               *rb, *wb;
+    struct request_parser parser;
+};
+
+/** Un extremo de la copia en COPY */
+struct copy {
+    /** descriptor de este extremo (apunta a client_fd / origin_fd) */
+    int         *fd;
+    /** buffer donde se escribe lo leído de este extremo */
+    buffer      *rb;
+    /** buffer de donde se lee lo que se escribe a este extremo */
+    buffer      *wb;
+    /** sentidos aún abiertos: OP_READ (lectura) y/o OP_WRITE (escritura) */
+    fd_interest  duplex;
+    /** true si escribir a este extremo es enviar al origen (métricas) */
+    bool         to_origin;
+    struct copy *other;
+};
+
 /*
  * Estructura principal de una conexión SOCKSv5.
  * Se reutiliza mediante un pool para evitar malloc/free por cada cliente.
@@ -80,26 +135,51 @@ struct socks5 {
     socklen_t               client_addr_len;
     int                     client_fd;
 
-    /** Información del origen (preparada para Hito 3) */
+    /** Información del origen */
     struct sockaddr_storage origin_addr;
     socklen_t               origin_addr_len;
     int                     origin_fd;
+    /** lista retornada por getaddrinfo() (ownership) */
     struct addrinfo        *origin_resolution;
+    /** próximo candidato a intentar en connect() */
+    struct addrinfo        *origin_current;
+    /** entrada sintética para ATYP IPv4 / IPv6 (apunta a origin_addr) */
+    struct addrinfo         literal_ai;
+    /** último errno de un intento de conexión fallido */
+    int                     last_connect_errno;
+    /** resolución DNS en curso (NULL si no hay) */
+    struct dns_job         *dns_job;
+
+    /** Request parseado (fuera de la union: se usa luego para el log) */
+    struct request request;
+    bool           request_parsed;
+    uint8_t        reply_status;
 
     /** Máquina de estados */
     struct state_machine stm;
 
     /** Estado por fase del cliente */
     union {
-        struct hello_st hello;
-        struct auth_st  auth;
+        struct hello_st   hello;
+        struct auth_st    auth;
+        struct request_st request;
     } client;
 
-    /** Buffers de I/O */
-    uint8_t raw_buff_a[SOCKS5_BUFFER_SIZE];
-    uint8_t raw_buff_b[SOCKS5_BUFFER_SIZE];
-    buffer  read_buffer;
-    buffer  write_buffer;
+    /** Estado de COPY */
+    struct copy client_copy;
+    struct copy origin_copy;
+
+    /**
+     * Buffers de I/O: un único bloque de 2 * raw_buff_size bytes alocado
+     * según config_get_io_buffer_size() (se preserva al reutilizar del pool
+     * si el tamaño no cambió).
+     */
+    uint8_t *raw_buff;
+    size_t   raw_buff_size;
+    /** cliente -> origen (durante el handshake: lo recibido del cliente) */
+    buffer   read_buffer;
+    /** origen -> cliente (durante el handshake: las respuestas) */
+    buffer   write_buffer;
 
     /** Identidad autenticada */
     bool authenticated;
@@ -124,7 +204,7 @@ socks5_new(const int client_fd) {
     struct socks5 *ret;
 
     if (pool == NULL) {
-        ret = malloc(sizeof(*ret));
+        ret = calloc(1, sizeof(*ret));
     } else {
         ret  = pool;
         pool = pool->next;
@@ -135,7 +215,23 @@ socks5_new(const int client_fd) {
         return NULL;
     }
 
+    // preservar los buffers de un objeto reutilizado del pool
+    uint8_t *raw      = ret->raw_buff;
+    size_t   raw_size = ret->raw_buff_size;
     memset(ret, 0, sizeof(*ret));
+
+    const size_t want = config_get_io_buffer_size();
+    if (raw == NULL || raw_size != want) {
+        free(raw);
+        raw_size = want;
+        raw      = malloc(2 * raw_size);
+        if (raw == NULL) {
+            free(ret);
+            return NULL;
+        }
+    }
+    ret->raw_buff      = raw;
+    ret->raw_buff_size = raw_size;
 
     ret->client_fd         = client_fd;
     ret->origin_fd         = -1;
@@ -147,26 +243,32 @@ socks5_new(const int client_fd) {
     ret->stm.states    = client_statbl;
     stm_init(&ret->stm);
 
-    buffer_init(&ret->read_buffer, N(ret->raw_buff_a), ret->raw_buff_a);
-    buffer_init(&ret->write_buffer, N(ret->raw_buff_b), ret->raw_buff_b);
+    buffer_init(&ret->read_buffer, raw_size, raw);
+    buffer_init(&ret->write_buffer, raw_size, raw + raw_size);
 
+    metrics_connection_opened();
     return ret;
 }
 
+/** Libera los recursos de la conexión (última referencia). */
 static void
-socks5_cleanup_fields(struct socks5 *s) {
+socks5_release_resources(struct socks5 *s) {
+    resolver_release(s->dns_job);
+    s->dns_job = NULL;
     if (s->origin_resolution != NULL) {
         freeaddrinfo(s->origin_resolution);
         s->origin_resolution = NULL;
     }
+    s->origin_current = NULL;
     memset(s->username, 0, sizeof(s->username));
     s->authenticated = false;
+    metrics_connection_closed();
 }
 
-/** Realmente libera la memoria del objeto */
+/** Realmente libera la memoria del objeto (ya sin recursos de conexión) */
 static void
 socks5_destroy_(struct socks5 *s) {
-    socks5_cleanup_fields(s);
+    free(s->raw_buff);
     free(s);
 }
 
@@ -179,13 +281,13 @@ socks5_destroy(struct socks5 *s) {
         return;
     }
     if (s->references <= 1) {
-        socks5_cleanup_fields(s);
+        socks5_release_resources(s);
         if (pool_size < max_pool) {
             s->next = pool;
             pool    = s;
             pool_size++;
         } else {
-            free(s);
+            socks5_destroy_(s);
         }
     } else {
         s->references -= 1;
@@ -252,6 +354,11 @@ fail:
         close(client);
     }
     socks5_destroy(state);
+}
+
+static bool
+is_transient_errno(void) {
+    return errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR;
 }
 
 ////////////////////////////////////////////////////////////////////
@@ -329,11 +436,7 @@ hello_read(struct selector_key *key) {
     } else if (n == 0) {
         ret = ERROR;
     } else {
-        if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
-            ret = HELLO_READ;
-        } else {
-            ret = ERROR;
-        }
+        ret = is_transient_errno() ? HELLO_READ : ERROR;
     }
 
     return error ? ERROR : ret;
@@ -351,24 +454,18 @@ hello_write(struct selector_key *key) {
         buffer_read_adv(d->wb, n);
         if (!buffer_can_read(d->wb)) {
             if (d->method == SOCKS_HELLO_USERNAME_PASSWORD) {
-                if (SELECTOR_SUCCESS == selector_set_interest_key(key, OP_READ)) {
-                    ret = AUTH_READ;
-                } else {
-                    ret = ERROR;
-                }
+                ret = (SELECTOR_SUCCESS == selector_set_interest_key(key, OP_READ)) ? AUTH_READ : ERROR;
+            } else if (d->method == SOCKS_HELLO_NOAUTHENTICATION_REQUIRED) {
+                ret = (SELECTOR_SUCCESS == selector_set_interest_key(key, OP_READ)) ? REQUEST_READ : ERROR;
             } else {
-                // 0xFF (sin método aceptable) ya enviado, o 0x00 (placeholder Hito 2)
+                // 0xFF (sin método aceptable) ya enviado
                 ret = DONE;
             }
         }
     } else if (n == 0) {
         ret = ERROR;
     } else {
-        if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
-            ret = HELLO_WRITE;
-        } else {
-            ret = ERROR;
-        }
+        ret = is_transient_errno() ? HELLO_WRITE : ERROR;
     }
 
     return ret;
@@ -434,10 +531,7 @@ auth_read(struct selector_key *key) {
         } else if (n == 0) {
             return ERROR;
         } else {
-            if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
-                return AUTH_READ;
-            }
-            return ERROR;
+            return is_transient_errno() ? AUTH_READ : ERROR;
         }
     }
 
@@ -466,21 +560,460 @@ auth_write(struct selector_key *key) {
     if (n > 0) {
         buffer_read_adv(d->wb, n);
         if (!buffer_can_read(d->wb)) {
-            // Tanto en éxito (placeholder hasta Hito 3) como en fallo (!= 0x00),
-            // tras enviar los 2 bytes de respuesta se pasa a DONE.
-            ret = DONE;
+            if (d->status == SOCKS_AUTH_SUCCESS) {
+                ret = (SELECTOR_SUCCESS == selector_set_interest_key(key, OP_READ)) ? REQUEST_READ : ERROR;
+            } else {
+                // credenciales inválidas: tras enviar los 2 bytes se cierra
+                ret = DONE;
+            }
         }
     } else if (n == 0) {
         ret = ERROR;
     } else {
-        if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
-            ret = AUTH_WRITE;
-        } else {
-            ret = ERROR;
-        }
+        ret = is_transient_errno() ? AUTH_WRITE : ERROR;
     }
 
     return ret;
+}
+
+////////////////////////////////////////////////////////////////////
+// REQUEST (RFC 1928 secciones 4, 5 y 6)
+
+/**
+ * Único punto donde se decide la respuesta al request: la serializa en
+ * write_buffer (con BND.ADDR/BND.PORT reales vía getsockname() si hubo
+ * éxito), registra el acceso y las métricas, y pasa a REQUEST_WRITE.
+ * Puede invocarse con la key del cliente o del origen.
+ */
+static unsigned
+request_reply(struct selector_key *key, struct socks5 *s, const uint8_t rep) {
+    struct sockaddr_storage bnd;
+    socklen_t               bnd_len = sizeof(bnd);
+    const struct sockaddr  *bnd_ptr = NULL;
+
+    if (rep == SOCKS_REP_SUCCEEDED && s->origin_fd != -1
+        && getsockname(s->origin_fd, (struct sockaddr *)&bnd, &bnd_len) == 0) {
+        bnd_ptr = (const struct sockaddr *)&bnd;
+    }
+
+    s->reply_status = rep;
+    logger_access(s->authenticated ? s->username : NULL,
+                  (const struct sockaddr *)&s->client_addr,
+                  s->request_parsed ? &s->request : NULL, rep);
+    metrics_connect_result(rep);
+
+    if (-1 == request_marshall(&s->write_buffer, rep, bnd_ptr)) {
+        return ERROR;
+    }
+    if (s->origin_fd != -1
+        && SELECTOR_SUCCESS != selector_set_interest(key->s, s->origin_fd, OP_NOOP)) {
+        return ERROR;
+    }
+    if (SELECTOR_SUCCESS != selector_set_interest(key->s, s->client_fd, OP_WRITE)) {
+        return ERROR;
+    }
+    return REQUEST_WRITE;
+}
+
+/**
+ * Intenta conectar al candidato actual (`origin_current`) y, ante fallos
+ * inmediatos, a los siguientes. Nunca bloquea: connect() no bloqueante.
+ */
+static unsigned
+request_connect_next(struct selector_key *key, struct socks5 *s) {
+    while (s->origin_current != NULL) {
+        struct addrinfo *ai = s->origin_current;
+        s->origin_current   = ai->ai_next;  // próximo candidato si éste falla
+
+        const int fd = socket(ai->ai_family, SOCK_STREAM, IPPROTO_TCP);
+        if (fd < 0) {
+            s->last_connect_errno = errno;
+            continue;
+        }
+        if (selector_fd_set_nio(fd) == -1) {
+            s->last_connect_errno = errno;
+            close(fd);
+            continue;
+        }
+
+        const int r = connect(fd, ai->ai_addr, ai->ai_addrlen);
+        if (r == -1 && errno != EINPROGRESS && errno != EINTR) {
+            // fallo inmediato (ECONNREFUSED, ENETUNREACH, ...): siguiente IP
+            s->last_connect_errno = errno;
+            close(fd);
+            continue;
+        }
+
+        const fd_interest interest = (r == 0) ? OP_NOOP : OP_WRITE;
+        if (SELECTOR_SUCCESS != selector_register(key->s, fd, &socks5_handler, interest, s)) {
+            s->last_connect_errno = ENOMEM;
+            close(fd);
+            continue;
+        }
+        // ahora client_fd y origin_fd referencian al mismo struct socks5
+        s->origin_fd = fd;
+        s->references++;
+
+        if (r == 0) {
+            return request_reply(key, s, SOCKS_REP_SUCCEEDED);
+        }
+        return REQUEST_CONNECTING;
+    }
+
+    // se agotaron todas las direcciones
+    return request_reply(key, s, errno_to_rep(s->last_connect_errno));
+}
+
+static void
+request_read_init(const unsigned state, struct selector_key *key) {
+    (void)state;
+    struct socks5     *s = ATTACHMENT(key);
+    struct request_st *d = &s->client.request;
+
+    d->rb              = &s->read_buffer;
+    d->wb              = &s->write_buffer;
+    d->parser.request  = &s->request;
+    s->request_parsed  = false;
+    request_parser_init(&d->parser);
+}
+
+static void
+request_read_close(const unsigned state, struct selector_key *key) {
+    (void)state;
+    request_parser_close(&ATTACHMENT(key)->client.request.parser);
+}
+
+static void
+request_set_literal(struct socks5 *s, const int family) {
+    memset(&s->literal_ai, 0, sizeof(s->literal_ai));
+    s->literal_ai.ai_family   = family;
+    s->literal_ai.ai_socktype = SOCK_STREAM;
+    s->literal_ai.ai_protocol = IPPROTO_TCP;
+    s->literal_ai.ai_addr     = (struct sockaddr *)&s->origin_addr;
+    s->literal_ai.ai_addrlen  = s->origin_addr_len;
+    s->literal_ai.ai_next     = NULL;
+    s->origin_current         = &s->literal_ai;
+}
+
+static unsigned
+request_process(struct selector_key *key, struct socks5 *s, const enum request_state st,
+                const bool error) {
+    if (error) {
+        return request_reply(key, s, request_error_to_rep(st));
+    }
+    s->request_parsed     = true;
+    s->last_connect_errno = EHOSTUNREACH;
+
+    if (s->request.cmd != SOCKS_REQ_CMD_CONNECT) {
+        return request_reply(key, s, SOCKS_REP_COMMAND_UNSUPPORTED);
+    }
+
+    // mientras se resuelve / conecta no se consume nada del cliente
+    if (SELECTOR_SUCCESS != selector_set_interest(key->s, s->client_fd, OP_NOOP)) {
+        return ERROR;
+    }
+
+    switch (s->request.atyp) {
+        case SOCKS_ATYP_IPV4: {
+            struct sockaddr_in *in = (struct sockaddr_in *)&s->origin_addr;
+            memset(&s->origin_addr, 0, sizeof(s->origin_addr));
+            in->sin_family     = AF_INET;
+            in->sin_addr       = s->request.dst_addr.ipv4;
+            in->sin_port       = s->request.dst_port;
+            s->origin_addr_len = sizeof(*in);
+            request_set_literal(s, AF_INET);
+            return request_connect_next(key, s);
+        }
+        case SOCKS_ATYP_IPV6: {
+            struct sockaddr_in6 *in6 = (struct sockaddr_in6 *)&s->origin_addr;
+            memset(&s->origin_addr, 0, sizeof(s->origin_addr));
+            in6->sin6_family   = AF_INET6;
+            in6->sin6_addr     = s->request.dst_addr.ipv6;
+            in6->sin6_port     = s->request.dst_port;
+            s->origin_addr_len = sizeof(*in6);
+            request_set_literal(s, AF_INET6);
+            return request_connect_next(key, s);
+        }
+        case SOCKS_ATYP_DOMAIN:
+            if (strlen(s->request.dst_addr.fqdn) != s->request.fqdn_len) {
+                // NUL embebido: no es un nombre resoluble
+                return request_reply(key, s, SOCKS_REP_HOST_UNREACHABLE);
+            }
+            if (0 != resolver_start(key->s, s->client_fd, s->request.dst_addr.fqdn,
+                                    s->request.dst_port, &s->dns_job)) {
+                return request_reply(key, s, SOCKS_REP_GENERAL_FAILURE);
+            }
+            return REQUEST_RESOLV;
+    }
+    return request_reply(key, s, SOCKS_REP_ATYP_UNSUPPORTED);
+}
+
+static unsigned
+request_read(struct selector_key *key) {
+    struct socks5     *s     = ATTACHMENT(key);
+    struct request_st *d     = &s->client.request;
+    bool               error = false;
+
+    if (key->fd != s->client_fd) {
+        return REQUEST_READ;
+    }
+
+    // Pipelining: si ya hay bytes en read_buffer se consumen sin recv()
+    if (!buffer_can_read(d->rb)) {
+        size_t   count;
+        uint8_t *ptr = buffer_write_ptr(d->rb, &count);
+        if (count == 0) {
+            buffer_compact(d->rb);
+            ptr = buffer_write_ptr(d->rb, &count);
+        }
+        const ssize_t n = recv(key->fd, ptr, count, 0);
+        if (n > 0) {
+            buffer_write_adv(d->rb, n);
+        } else if (n == 0) {
+            return ERROR;
+        } else {
+            return is_transient_errno() ? REQUEST_READ : ERROR;
+        }
+    }
+
+    const enum request_state st = request_consume(d->rb, &d->parser, &error);
+    if (request_is_done(st, &error)) {
+        return request_process(key, s, st, error);
+    }
+    return REQUEST_READ;
+}
+
+/**
+ * Fin de la resolución DNS (handle_block sobre client_fd).
+ */
+static unsigned
+request_resolv_done(struct selector_key *key) {
+    struct socks5   *s       = ATTACHMENT(key);
+    struct addrinfo *res     = NULL;
+    int              gai_err = 0;
+    int              sys_err = 0;
+
+    if (s->dns_job == NULL || !resolver_take_result(s->dns_job, &res, &gai_err, &sys_err)) {
+        // notificación espuria (por ejemplo, fd reutilizado): seguir esperando
+        return REQUEST_RESOLV;
+    }
+    resolver_release(s->dns_job);
+    s->dns_job = NULL;
+
+    if (gai_err != 0 || res == NULL) {
+        if (res != NULL) {
+            freeaddrinfo(res);
+        }
+        return request_reply(key, s, gai_err != 0 ? gai_error_to_rep(gai_err, sys_err)
+                                                  : SOCKS_REP_HOST_UNREACHABLE);
+    }
+
+    s->origin_resolution = res;
+    s->origin_current    = res;
+    return request_connect_next(key, s);
+}
+
+/**
+ * connect() no bloqueante terminó (OP_WRITE sobre origin_fd): éxito o fallo.
+ */
+static unsigned
+request_connecting(struct selector_key *key) {
+    struct socks5 *s = ATTACHMENT(key);
+
+    if (key->fd != s->origin_fd) {
+        return REQUEST_CONNECTING;
+    }
+
+    int       err = 0;
+    socklen_t len = sizeof(err);
+    if (getsockopt(s->origin_fd, SOL_SOCKET, SO_ERROR, &err, &len) == -1) {
+        err = errno;
+    }
+
+    if (err == 0) {
+        struct sockaddr_storage peer;
+        socklen_t               peer_len = sizeof(peer);
+        if (getpeername(s->origin_fd, (struct sockaddr *)&peer, &peer_len) == 0) {
+            return request_reply(key, s, SOCKS_REP_SUCCEEDED);
+        }
+        if (errno == ENOTCONN) {
+            // evento espurio: el connect sigue en curso
+            return REQUEST_CONNECTING;
+        }
+        err = errno;
+    }
+
+    // Fallback multi-IP: descartar este socket y probar con el siguiente.
+    // socksv5_close() hace el close(), pone origin_fd = -1 y decrementa references.
+    s->last_connect_errno = err;
+    selector_unregister_fd(key->s, s->origin_fd);
+    return request_connect_next(key, s);
+}
+
+static unsigned
+request_write(struct selector_key *key) {
+    struct socks5 *s = ATTACHMENT(key);
+    buffer        *b = &s->write_buffer;
+
+    if (key->fd != s->client_fd) {
+        return REQUEST_WRITE;
+    }
+
+    size_t        count;
+    uint8_t      *ptr = buffer_read_ptr(b, &count);
+    const ssize_t n   = send(key->fd, ptr, count, MSG_NOSIGNAL);
+
+    if (n > 0) {
+        buffer_read_adv(b, n);
+        if (!buffer_can_read(b)) {
+            return (s->reply_status == SOCKS_REP_SUCCEEDED) ? COPY : DONE;
+        }
+        return REQUEST_WRITE;
+    }
+    if (n < 0 && is_transient_errno()) {
+        return REQUEST_WRITE;
+    }
+    return ERROR;
+}
+
+////////////////////////////////////////////////////////////////////
+// COPY
+
+static bool
+buffer_has_space(buffer *b) {
+    return buffer_can_write(b) || b->read > b->data;
+}
+
+static fd_interest
+copy_interest(struct copy *c) {
+    fd_interest ret = OP_NOOP;
+    if ((c->duplex & OP_READ) && buffer_has_space(c->rb)) {
+        ret |= OP_READ;
+    }
+    if ((c->duplex & OP_WRITE) && buffer_can_read(c->wb)) {
+        ret |= OP_WRITE;
+    }
+    return ret;
+}
+
+/** Recalcula los intereses de ambos extremos. Retorna el próximo estado. */
+static unsigned
+copy_update(fd_selector selector, struct socks5 *s) {
+    if (s->client_copy.duplex == OP_NOOP && s->origin_copy.duplex == OP_NOOP) {
+        return DONE;
+    }
+    struct copy *ends[] = {&s->client_copy, &s->origin_copy};
+    for (unsigned i = 0; i < N(ends); i++) {
+        if (*ends[i]->fd != -1
+            && SELECTOR_SUCCESS != selector_set_interest(selector, *ends[i]->fd, copy_interest(ends[i]))) {
+            return ERROR;
+        }
+    }
+    return COPY;
+}
+
+static void
+copy_init(const unsigned state, struct selector_key *key) {
+    (void)state;
+    struct socks5 *s = ATTACHMENT(key);
+    struct copy   *c = &s->client_copy;
+    struct copy   *o = &s->origin_copy;
+
+    c->fd        = &s->client_fd;
+    c->rb        = &s->read_buffer;
+    c->wb        = &s->write_buffer;
+    c->duplex    = OP_READ | OP_WRITE;
+    c->to_origin = false;
+    c->other     = o;
+
+    o->fd        = &s->origin_fd;
+    o->rb        = &s->write_buffer;
+    o->wb        = &s->read_buffer;
+    o->duplex    = OP_READ | OP_WRITE;
+    o->to_origin = true;
+    o->other     = c;
+
+    // Si quedaron bytes del cliente (pipelining) el origen arranca con OP_WRITE
+    copy_update(key->s, s);
+}
+
+static struct copy *
+copy_ptr(struct selector_key *key) {
+    struct socks5 *s = ATTACHMENT(key);
+    if (key->fd == s->client_fd) {
+        return &s->client_copy;
+    }
+    if (key->fd == s->origin_fd) {
+        return &s->origin_copy;
+    }
+    return NULL;
+}
+
+/** Cierra el sentido de escritura de `c` (shutdown(SHUT_WR)) si aún estaba abierto. */
+static void
+copy_shutdown_write(struct copy *c) {
+    if (c->duplex & OP_WRITE) {
+        if (*c->fd != -1) {
+            shutdown(*c->fd, SHUT_WR);
+        }
+        c->duplex &= ~OP_WRITE;
+    }
+}
+
+static unsigned
+copy_read(struct selector_key *key) {
+    struct copy *c = copy_ptr(key);
+    if (c == NULL) {
+        return COPY;
+    }
+    buffer *b = c->rb;
+
+    if (!buffer_can_write(b)) {
+        buffer_compact(b);
+    }
+    size_t   count;
+    uint8_t *ptr = buffer_write_ptr(b, &count);
+    if (count > 0 && (c->duplex & OP_READ)) {
+        const ssize_t n = recv(key->fd, ptr, count, 0);
+        if (n > 0) {
+            buffer_write_adv(b, n);
+        } else if (n == 0) {
+            // half-close: este extremo no enviará más datos
+            c->duplex &= ~OP_READ;
+            if (!buffer_can_read(b)) {
+                copy_shutdown_write(c->other);
+            }
+        } else if (!is_transient_errno()) {
+            return ERROR;
+        }
+    }
+    return copy_update(key->s, ATTACHMENT(key));
+}
+
+static unsigned
+copy_write(struct selector_key *key) {
+    struct copy *c = copy_ptr(key);
+    if (c == NULL) {
+        return COPY;
+    }
+    buffer *b = c->wb;
+
+    size_t   count;
+    uint8_t *ptr = buffer_read_ptr(b, &count);
+    if (count > 0 && (c->duplex & OP_WRITE)) {
+        const ssize_t n = send(key->fd, ptr, count, MSG_NOSIGNAL);
+        if (n > 0) {
+            buffer_read_adv(b, n);
+            metrics_add_bytes(c->to_origin, (size_t)n);
+            if (!buffer_can_read(b) && !(c->other->duplex & OP_READ)) {
+                // el otro extremo ya cerró y se drenó todo: propagar el FIN
+                copy_shutdown_write(c);
+            }
+        } else if (n < 0 && !is_transient_errno()) {
+            return ERROR;
+        }
+    }
+    return copy_update(key->s, ATTACHMENT(key));
 }
 
 ////////////////////////////////////////////////////////////////////
@@ -508,6 +1041,30 @@ static const struct state_definition client_statbl[] = {
         .on_write_ready = auth_write,
     },
     {
+        .state         = REQUEST_READ,
+        .on_arrival    = request_read_init,
+        .on_departure  = request_read_close,
+        .on_read_ready = request_read,
+    },
+    {
+        .state          = REQUEST_RESOLV,
+        .on_block_ready = request_resolv_done,
+    },
+    {
+        .state          = REQUEST_CONNECTING,
+        .on_write_ready = request_connecting,
+    },
+    {
+        .state          = REQUEST_WRITE,
+        .on_write_ready = request_write,
+    },
+    {
+        .state          = COPY,
+        .on_arrival     = copy_init,
+        .on_read_ready  = copy_read,
+        .on_write_ready = copy_write,
+    },
+    {
         .state = DONE,
     },
     {
@@ -520,10 +1077,27 @@ static const struct state_definition client_statbl[] = {
 
 static void socksv5_done(struct selector_key *key);
 
+/** Estados que necesitan handler de lectura/escritura en el estado actual */
+static bool
+state_has_read(const unsigned st) {
+    return client_statbl[st].on_read_ready != NULL;
+}
+
+static bool
+state_has_write(const unsigned st) {
+    return client_statbl[st].on_write_ready != NULL;
+}
+
 static void
 socksv5_read(struct selector_key *key) {
-    struct state_machine    *stm = &ATTACHMENT(key)->stm;
-    const enum socks_v5state st  = stm_handler_read(stm, key);
+    struct state_machine *stm = &ATTACHMENT(key)->stm;
+
+    // POLLHUP/POLLERR se despachan a handle_read: si el estado actual no lee,
+    // se ignora (stm_handler_read abortaría).
+    if (!state_has_read(stm_state(stm))) {
+        return;
+    }
+    const enum socks_v5state st = stm_handler_read(stm, key);
 
     if (ERROR == st || DONE == st) {
         socksv5_done(key);
@@ -534,11 +1108,15 @@ static void
 socksv5_write(struct selector_key *key) {
     struct socks5        *s   = ATTACHMENT(key);
     struct state_machine *stm = &s->stm;
-    enum socks_v5state    st  = stm_handler_write(stm, key);
 
-    // Si al transicionar HELLO_WRITE -> AUTH_READ ya hay bytes en read_buffer
-    // (pipelining), consumirlos directamente sin bloquear esperando OP_READ.
-    if (AUTH_READ == st && buffer_can_read(&s->read_buffer)) {
+    if (!state_has_write(stm_state(stm))) {
+        return;
+    }
+    enum socks_v5state st = stm_handler_write(stm, key);
+
+    // Pipelining: si al pasar a AUTH_READ / REQUEST_READ ya hay bytes en
+    // read_buffer, consumirlos directamente sin esperar un nuevo OP_READ.
+    if ((AUTH_READ == st || REQUEST_READ == st) && buffer_can_read(&s->read_buffer)) {
         st = stm_handler_read(stm, key);
     }
 
@@ -549,8 +1127,15 @@ socksv5_write(struct selector_key *key) {
 
 static void
 socksv5_block(struct selector_key *key) {
-    struct state_machine    *stm = &ATTACHMENT(key)->stm;
-    const enum socks_v5state st  = stm_handler_block(stm, key);
+    struct socks5        *s   = ATTACHMENT(key);
+    struct state_machine *stm = &s->stm;
+
+    // Una notificación puede llegar a un fd reutilizado por otra conexión:
+    // solo se despacha si esta conexión realmente espera una resolución.
+    if (key->fd != s->client_fd || REQUEST_RESOLV != stm_state(stm)) {
+        return;
+    }
+    const enum socks_v5state st = stm_handler_block(stm, key);
 
     if (ERROR == st || DONE == st) {
         socksv5_done(key);
@@ -565,6 +1150,10 @@ socksv5_close(struct selector_key *key) {
     }
 
     if (key->fd == s->client_fd) {
+        // Cancelar la resolución pendiente ANTES de cerrar client_fd: el hilo
+        // DNS ya no notificará sobre este descriptor.
+        resolver_release(s->dns_job);
+        s->dns_job   = NULL;
         s->client_fd = -1;
     } else if (key->fd == s->origin_fd) {
         s->origin_fd = -1;

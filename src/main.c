@@ -17,6 +17,9 @@
 #include <unistd.h>
 
 #include "args.h"
+#include "config.h"
+#include "logger.h"
+#include "metrics.h"
 #include "netutils.h"
 #include "selector.h"
 #include "socks5nio.h"
@@ -131,6 +134,9 @@ main(const int argc, char **argv) {
     int             server_fds[MAX_PASSIVE_FDS];
     int             n_servers            = 0;
 
+    config_init();
+    config_set_disectors_enabled(args.disectors_enabled);
+    metrics_init();
     users_init();
     for (int i = 0; i < MAX_USERS && args.users[i].name != NULL; i++) {
         const enum users_status us = users_add(args.users[i].name, args.users[i].pass);
@@ -181,6 +187,10 @@ main(const int argc, char **argv) {
         goto finally;
     }
 
+    // Vaciar el buffer de stdio antes de pasar STDOUT_FILENO a write(2) no bloqueante
+    fflush(stdout);
+    logger_init(selector);
+
     const struct fd_handler socksv5 = {
         .handle_read  = socksv5_passive_accept,
         .handle_write = NULL,
@@ -212,6 +222,8 @@ finally:
         perror(err_msg);
         ret = 1;
     }
+
+    logger_close();
 
     if (selector != NULL) {
         selector_destroy(selector);

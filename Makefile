@@ -9,6 +9,9 @@ TARGET       := socks5d
 SERVER_OBJS := \
 	$(BUILD_DIR)/main.o \
 	$(BUILD_DIR)/args.o \
+	$(BUILD_DIR)/config.o \
+	$(BUILD_DIR)/metrics.o \
+	$(BUILD_DIR)/logger.o \
 	$(BUILD_DIR)/selector.o \
 	$(BUILD_DIR)/stm.o \
 	$(BUILD_DIR)/buffer.o \
@@ -16,6 +19,8 @@ SERVER_OBJS := \
 	$(BUILD_DIR)/users.o \
 	$(BUILD_DIR)/hello.o \
 	$(BUILD_DIR)/auth.o \
+	$(BUILD_DIR)/request.o \
+	$(BUILD_DIR)/resolver.o \
 	$(BUILD_DIR)/socks5nio.o
 
 TESTS := \
@@ -27,7 +32,8 @@ TESTS := \
 	$(BUILD_DIR)/stm_test \
 	$(BUILD_DIR)/users_test \
 	$(BUILD_DIR)/hello_test \
-	$(BUILD_DIR)/auth_test
+	$(BUILD_DIR)/auth_test \
+	$(BUILD_DIR)/request_test
 
 .PHONY: all test clean
 
@@ -56,17 +62,23 @@ $(BUILD_DIR)/args.o: src/args.h
 $(BUILD_DIR)/auth.o: src/auth.h src/buffer.h
 $(BUILD_DIR)/auth_test.o: src/auth.h src/buffer.h src/tests.h
 $(BUILD_DIR)/buffer.o: src/buffer.h
+$(BUILD_DIR)/config.o: src/config.h
 $(BUILD_DIR)/hello.o: src/hello.h src/buffer.h
 $(BUILD_DIR)/hello_test.o: src/hello.h src/buffer.h src/tests.h
-$(BUILD_DIR)/main.o: src/args.h src/netutils.h src/selector.h src/socks5nio.h src/users.h
+$(BUILD_DIR)/logger.o: src/logger.h src/buffer.h src/metrics.h src/request.h src/selector.h
+$(BUILD_DIR)/main.o: src/args.h src/config.h src/logger.h src/metrics.h src/netutils.h src/selector.h src/socks5nio.h src/users.h
+$(BUILD_DIR)/metrics.o: src/metrics.h
 $(BUILD_DIR)/netutils.o: src/netutils.h src/buffer.h
 $(BUILD_DIR)/netutils_test.o: src/netutils.h src/buffer.h
 $(BUILD_DIR)/parser.o: src/parser.h
 $(BUILD_DIR)/parser_test.o: src/parser.h
 $(BUILD_DIR)/parser_utils.o: src/parser_utils.h src/parser.h
 $(BUILD_DIR)/parser_utils_test.o: src/parser_utils.h src/parser.h
+$(BUILD_DIR)/request.o: src/request.h src/buffer.h
+$(BUILD_DIR)/request_test.o: src/request.h src/buffer.h src/tests.h
+$(BUILD_DIR)/resolver.o: src/resolver.h src/selector.h
 $(BUILD_DIR)/selector.o: src/selector.h
-$(BUILD_DIR)/socks5nio.o: src/socks5nio.h src/auth.h src/buffer.h src/hello.h src/netutils.h src/selector.h src/stm.h src/users.h
+$(BUILD_DIR)/socks5nio.o: src/socks5nio.h src/auth.h src/buffer.h src/config.h src/hello.h src/logger.h src/metrics.h src/netutils.h src/request.h src/resolver.h src/selector.h src/stm.h src/users.h
 $(BUILD_DIR)/stm.o: src/stm.h
 $(BUILD_DIR)/stm_test.o: src/stm.h src/selector.h
 $(BUILD_DIR)/users.o: src/users.h
@@ -98,6 +110,9 @@ $(BUILD_DIR)/hello_test: $(BUILD_DIR)/hello_test.o $(BUILD_DIR)/hello.o $(BUILD_
 	$(CC) $(CFLAGS) $^ -o $@ $(CHECK_LIBS)
 
 $(BUILD_DIR)/auth_test: $(BUILD_DIR)/auth_test.o $(BUILD_DIR)/auth.o $(BUILD_DIR)/buffer.o | $(BUILD_DIR)
+	$(CC) $(CFLAGS) $^ -o $@ $(CHECK_LIBS)
+
+$(BUILD_DIR)/request_test: $(BUILD_DIR)/request_test.o $(BUILD_DIR)/request.o $(BUILD_DIR)/buffer.o | $(BUILD_DIR)
 	$(CC) $(CFLAGS) $^ -o $@ $(CHECK_LIBS)
 
 clean:
