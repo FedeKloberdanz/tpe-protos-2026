@@ -1,20 +1,24 @@
 /**
- * selector.c - un muliplexor de entrada salida
+ * selector.c - un multiplexor de entrada salida basado en ppoll(2)
  */
-#include <stdio.h>  // perror
-#include <stdlib.h> // malloc
-#include <string.h> // memset
-#include <assert.h> // :)
-#include <errno.h>  // :)
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+
+#include <stdio.h>  // perror, fprintf
+#include <stdlib.h> // malloc, calloc, realloc, free
+#include <string.h> // memset, memcpy
+#include <assert.h> // assert
+#include <errno.h>  // errno
 #include <pthread.h>
 
 #include <stdint.h> // SIZE_MAX
 #include <unistd.h>
 #include <fcntl.h>
+#include <poll.h>
+#include <signal.h>
 #include <sys/types.h>
 #include <sys/socket.h>
-#include <sys/select.h>
-#include <sys/signal.h>
 #include "selector.h"
 
 #define N(x) (sizeof(x)/sizeof((x)[0]))
@@ -38,6 +42,9 @@ selector_error(const selector_status status) {
         case SELECTOR_IARGS:
             msg = "Illegal argument";
             break;
+        case SELECTOR_FDINUSE:
+            msg = "File descriptor already in use";
+            break;
         case SELECTOR_IO:
             msg = "I/O error";
             break;
@@ -50,7 +57,8 @@ selector_error(const selector_status status) {
 
 static void
 wake_handler(const int signal) {
-    // nada que hacer. está solo para interrumpir el select
+    // nada que hacer. está solo para interrumpir el ppoll
+    (void)signal;
 }
 
 // señal a usar para las notificaciones de resolución
@@ -58,20 +66,20 @@ struct selector_init conf;
 static sigset_t emptyset, blockset;
 
 selector_status
-selector_init(const struct selector_init  *c) {
+selector_init(const struct selector_init *c) {
     memcpy(&conf, c, sizeof(conf));
 
     // inicializamos el sistema de comunicación entre threads y el selector
     // principal. La técnica se encuentra descripta en
     // "The new pselect() system call" <https://lwn.net/Articles/176911/>
-    //  March 24, 2006
+    // aplicada de forma equivalente a ppoll(2).
     selector_status   ret = SELECTOR_SUCCESS;
     struct sigaction act = {
         .sa_handler = wake_handler,
     };
 
     // 0. calculamos mascara para evitar que se interrumpa antes de llegar al
-    //    select
+    //    ppoll
     sigemptyset(&blockset);
     sigaddset  (&blockset, conf.signal);
     if(-1 == sigprocmask(SIG_BLOCK, &blockset, NULL)) {
@@ -82,7 +90,6 @@ selector_init(const struct selector_init  *c) {
     // 1. Registramos una función que atenderá la señal de interrupción
     //    del selector.
     //    Esta interrupción es útil en entornos multi-hilos.
-
     if (sigaction(conf.signal, &act, 0)) {
         ret = SELECTOR_IO;
         goto finally;
@@ -96,16 +103,16 @@ finally:
 selector_status
 selector_close(void) {
     // Nada para liberar.
-    // TODO(juan): podriamos reestablecer el handler de la señal.
     return SELECTOR_SUCCESS;
 }
 
 // estructuras internas
 struct item {
-   int                 fd;
-   fd_interest         interest;
-   const fd_handler   *handler;
-   void *              data;
+    int                 fd;
+    fd_interest         interest;
+    const fd_handler   *handler;
+    void               *data;
+    size_t              poll_idx;
 };
 
 /* tarea bloqueante */
@@ -125,44 +132,49 @@ struct blocking_job {
 /** marca para usar en item->fd para saber que no está en uso */
 static const int FD_UNUSED = -1;
 
+/** marca para indicar que el item no está en master_fds */
+static const size_t POLL_IDX_NONE = SIZE_MAX;
+
 /** verifica si el item está usado */
 #define ITEM_USED(i) ( ( FD_UNUSED != (i)->fd) )
 
 struct fdselector {
     // almacenamos en una jump table donde la entrada es el file descriptor.
-    // Asumimos que el espacio de file descriptors no va a ser esparso; pero
-    // esto podría mejorarse utilizando otra estructura de datos
     struct item    *fds;
     size_t          fd_size;  // cantidad de elementos posibles de fds
 
-    /** fd maximo para usar en select() */
+    /** fd máximo registrado */
     int max_fd;  // max(.fds[].fd)
 
-    /** descriptores prototipicos ser usados en select */
-    fd_set master_r, master_w;
-    /** para ser usado en el select() (recordar que select cambia el valor) */
-    fd_set  slave_r,  slave_w;
+    /** arreglo compacto de descriptores activos (interest != OP_NOOP) para ppoll */
+    struct pollfd  *master_fds;
+    nfds_t          master_nfds;
 
-    /** timeout prototipico para usar en select() */
+    /** copia de master_fds usada durante ppoll() e iteración de callbacks */
+    struct pollfd  *slave_fds;
+    size_t          slave_cap;
+
+    /** timeout prototípico para usar en ppoll() */
     struct timespec master_t;
-    /** tambien select() puede cambiar el valor */
+    /** copia del timeout para cada llamada a ppoll() */
     struct timespec slave_t;
 
-    // notificaciónes entre blocking jobs y el selector
+    // notificaciones entre blocking jobs y el selector
     volatile pthread_t      selector_thread;
-    /** protege el acceso a resolutions jobs */
+    /** protege el acceso a resolution_jobs */
     pthread_mutex_t         resolution_mutex;
     /**
-     * lista de trabajos blockeantes que finalizaron y que pueden ser
+     * lista de trabajos bloqueantes que finalizaron y que pueden ser
      * notificados.
      */
     struct blocking_job    *resolution_jobs;
 };
 
-/** cantidad máxima de file descriptors que la plataforma puede manejar */
-#define ITEMS_MAX_SIZE      FD_SETSIZE
-
-// en esta implementación el máximo está dado por el límite natural de select(2).
+/**
+ * cantidad máxima de file descriptors que maneja el selector.
+ * Sin la limitación de FD_SETSIZE (1024) propia de select(2).
+ */
+#define ITEMS_MAX_SIZE      65536
 
 /**
  * determina el tamaño a crecer, generando algo de slack para no tener
@@ -188,7 +200,8 @@ size_t next_capacity(const size_t n) {
 
 static inline void
 item_init(struct item *item) {
-    item->fd = FD_UNUSED;
+    item->fd       = FD_UNUSED;
+    item->poll_idx = POLL_IDX_NONE;
 }
 
 /**
@@ -204,48 +217,75 @@ items_init(fd_selector s, const size_t last) {
 }
 
 /**
- * calcula el fd maximo para ser utilizado en select()
+ * calcula el fd máximo registrado recorriendo hacia abajo desde max_fd
  */
 static int
 items_max_fd(fd_selector s) {
     int max = 0;
-    for(int i = 0; i <= s->max_fd; i++) {
+    for(int i = s->max_fd; i >= 0; i--) {
         struct item *item = s->fds + i;
         if(ITEM_USED(item)) {
-            if(item->fd > max) {
-                max = item->fd;
-            }
+            max = i;
+            break;
         }
     }
     return max;
 }
 
+static short
+interest_to_events(const fd_interest interest) {
+    short events = 0;
+    if(interest & OP_READ) {
+        events |= POLLIN;
+    }
+    if(interest & OP_WRITE) {
+        events |= POLLOUT;
+    }
+    return events;
+}
+
+/**
+ * mantiene actualizado el arreglo compacto master_fds en O(1) usando swap-with-last.
+ * Los fds con OP_NOOP se omiten para evitar eventos espurios (POLLHUP/POLLERR).
+ */
 static void
-items_update_fdset_for_fd(fd_selector s, const struct item * item) {
-    FD_CLR(item->fd, &s->master_r);
-    FD_CLR(item->fd, &s->master_w);
+items_update_pollfd_for_fd(fd_selector s, struct item *item) {
+    const short events = ITEM_USED(item) ? interest_to_events(item->interest) : 0;
 
-    if(ITEM_USED(item)) {
-        if(item->interest & OP_READ) {
-            FD_SET(item->fd, &(s->master_r));
+    if(events != 0) {
+        if(item->poll_idx == POLL_IDX_NONE) {
+            assert(s->master_nfds < s->fd_size);
+            const size_t idx = s->master_nfds++;
+            s->master_fds[idx].fd      = item->fd;
+            s->master_fds[idx].events  = events;
+            s->master_fds[idx].revents = 0;
+            item->poll_idx             = idx;
+        } else {
+            assert(item->poll_idx < s->master_nfds);
+            s->master_fds[item->poll_idx].events = events;
         }
-
-        if(item->interest & OP_WRITE) {
-            FD_SET(item->fd, &(s->master_w));
+    } else if(item->poll_idx != POLL_IDX_NONE) {
+        const size_t idx  = item->poll_idx;
+        const size_t last = --s->master_nfds;
+        if(idx != last) {
+            s->master_fds[idx] = s->master_fds[last];
+            const int moved_fd = s->master_fds[idx].fd;
+            s->fds[moved_fd].poll_idx = idx;
         }
+        item->poll_idx = POLL_IDX_NONE;
     }
 }
 
 /**
- * garantizar cierta cantidad de elemenos en `fds'.
- * Se asegura de que `n' sea un número que la plataforma donde corremos lo
- * soporta
+ * garantizar cierta cantidad de elementos en `fds' y `master_fds'.
+ * Se asegura de que `n' sea un número que el selector soporta.
  */
 static selector_status
 ensure_capacity(fd_selector s, const size_t n) {
     selector_status ret = SELECTOR_SUCCESS;
 
     const size_t element_size = sizeof(*s->fds);
+    const size_t pollfd_size  = sizeof(*s->master_fds);
     if(n < s->fd_size) {
         // nada para hacer, entra...
         ret = SELECTOR_SUCCESS;
@@ -256,28 +296,39 @@ ensure_capacity(fd_selector s, const size_t n) {
         // primera vez.. alocamos
         const size_t new_size = next_capacity(n);
 
-        s->fds = calloc(new_size, element_size);
-        if(NULL == s->fds) {
+        struct item   *fds        = calloc(new_size, element_size);
+        struct pollfd *master_fds = calloc(new_size, pollfd_size);
+        if(NULL == fds || NULL == master_fds) {
+            free(fds);
+            free(master_fds);
             ret = SELECTOR_ENOMEM;
         } else {
-            s->fd_size = new_size;
+            s->fds        = fds;
+            s->master_fds = master_fds;
+            s->fd_size    = new_size;
             items_init(s, 0);
         }
     } else {
         // hay que agrandar...
         const size_t new_size = next_capacity(n);
-        if (new_size > SIZE_MAX/element_size) { // ver MEM07-C
+        if (new_size > SIZE_MAX / element_size || new_size > SIZE_MAX / pollfd_size) { // ver MEM07-C
             ret = SELECTOR_ENOMEM;
         } else {
-            struct item *tmp = realloc(s->fds, new_size * element_size);
-            if(NULL == tmp) {
+            struct pollfd *tmp_poll = realloc(s->master_fds, new_size * pollfd_size);
+            if(NULL == tmp_poll) {
                 ret = SELECTOR_ENOMEM;
             } else {
-                s->fds     = tmp;
-                const size_t old_size = s->fd_size;
-                s->fd_size = new_size;
+                s->master_fds = tmp_poll;
+                struct item *tmp = realloc(s->fds, new_size * element_size);
+                if(NULL == tmp) {
+                    ret = SELECTOR_ENOMEM;
+                } else {
+                    s->fds = tmp;
+                    const size_t old_size = s->fd_size;
+                    s->fd_size = new_size;
 
-                items_init(s, old_size);
+                    items_init(s, old_size);
+                }
             }
         }
     }
@@ -294,7 +345,8 @@ selector_new(const size_t initial_elements) {
         ret->master_t.tv_sec  = conf.select_timeout.tv_sec;
         ret->master_t.tv_nsec = conf.select_timeout.tv_nsec;
         assert(ret->max_fd == 0);
-        ret->resolution_jobs  = 0;
+        ret->selector_thread  = pthread_self();
+        ret->resolution_jobs  = NULL;
         pthread_mutex_init(&ret->resolution_mutex, 0);
         if(0 != ensure_capacity(ret, initial_elements)) {
             selector_destroy(ret);
@@ -309,15 +361,14 @@ selector_destroy(fd_selector s) {
     // lean ya que se llama desde los casos fallidos de _new.
     if(s != NULL) {
         if(s->fds != NULL) {
-            for(size_t i = 0; i < s->fd_size ; i++) {
+            for(size_t i = 0; i < s->fd_size; i++) {
                 if(ITEM_USED(s->fds + i)) {
-                    selector_unregister_fd(s, i);
+                    selector_unregister_fd(s, (int)i);
                 }
             }
-            pthread_mutex_destroy(&s->resolution_mutex);
-            struct blocking_job* j = s->resolution_jobs;
+            struct blocking_job *j = s->resolution_jobs;
             while (j != NULL) {
-                struct blocking_job* aux = j;
+                struct blocking_job *aux = j;
                 j = j->next;
                 free(aux);
             }
@@ -325,6 +376,13 @@ selector_destroy(fd_selector s) {
             s->fds     = NULL;
             s->fd_size = 0;
         }
+        free(s->master_fds);
+        s->master_fds  = NULL;
+        s->master_nfds = 0;
+        free(s->slave_fds);
+        s->slave_fds   = NULL;
+        s->slave_cap   = 0;
+        pthread_mutex_destroy(&s->resolution_mutex);
         free(s);
     }
 }
@@ -333,10 +391,10 @@ selector_destroy(fd_selector s) {
 
 selector_status
 selector_register(fd_selector        s,
-                     const int          fd,
-                     const fd_handler  *handler,
-                     const fd_interest  interest,
-                     void *data) {
+                  const int          fd,
+                  const fd_handler  *handler,
+                  const fd_interest  interest,
+                  void *data) {
     selector_status ret = SELECTOR_SUCCESS;
     // 0. validación de argumentos
     if(s == NULL || INVALID_FD(fd) || handler == NULL) {
@@ -345,7 +403,7 @@ selector_register(fd_selector        s,
     }
     // 1. tenemos espacio?
     size_t ufd = (size_t)fd;
-    if(ufd > s->fd_size) {
+    if(ufd >= s->fd_size) {
         ret = ensure_capacity(s, ufd);
         if(SELECTOR_SUCCESS != ret) {
             goto finally;
@@ -353,7 +411,7 @@ selector_register(fd_selector        s,
     }
 
     // 2. registración
-    struct item * item = s->fds + ufd;
+    struct item *item = s->fds + ufd;
     if(ITEM_USED(item)) {
         ret = SELECTOR_FDINUSE;
         goto finally;
@@ -367,7 +425,7 @@ selector_register(fd_selector        s,
         if(fd > s->max_fd) {
             s->max_fd = fd;
         }
-        items_update_fdset_for_fd(s, item);
+        items_update_pollfd_for_fd(s, item);
     }
 
 finally:
@@ -375,11 +433,11 @@ finally:
 }
 
 selector_status
-selector_unregister_fd(fd_selector       s,
-                       const int         fd) {
+selector_unregister_fd(fd_selector s,
+                       const int   fd) {
     selector_status ret = SELECTOR_SUCCESS;
 
-    if(NULL == s || INVALID_FD(fd)) {
+    if(NULL == s || INVALID_FD(fd) || (size_t)fd >= s->fd_size) {
         ret = SELECTOR_IARGS;
         goto finally;
     }
@@ -397,14 +455,18 @@ selector_unregister_fd(fd_selector       s,
             .data = item->data,
         };
         item->handler->handle_close(&key);
+        // re-obtener puntero por si handle_close provocó un realloc
+        item = s->fds + fd;
     }
 
     item->interest = OP_NOOP;
-    items_update_fdset_for_fd(s, item);
+    items_update_pollfd_for_fd(s, item);
 
     memset(item, 0x00, sizeof(*item));
     item_init(item);
-    s->max_fd = items_max_fd(s);
+    if(fd == s->max_fd) {
+        s->max_fd = items_max_fd(s);
+    }
 
 finally:
     return ret;
@@ -414,7 +476,7 @@ selector_status
 selector_set_interest(fd_selector s, int fd, fd_interest i) {
     selector_status ret = SELECTOR_SUCCESS;
 
-    if(NULL == s || INVALID_FD(fd)) {
+    if(NULL == s || INVALID_FD(fd) || (size_t)fd >= s->fd_size) {
         ret = SELECTOR_IARGS;
         goto finally;
     }
@@ -424,7 +486,7 @@ selector_set_interest(fd_selector s, int fd, fd_interest i) {
         goto finally;
     }
     item->interest = i;
-    items_update_fdset_for_fd(s, item);
+    items_update_pollfd_for_fd(s, item);
 finally:
     return ret;
 }
@@ -443,41 +505,68 @@ selector_set_interest_key(struct selector_key *key, fd_interest i) {
 }
 
 /**
- * se encarga de manejar los resultados del select.
+ * se encarga de manejar los resultados del ppoll.
  * se encuentra separado para facilitar el testing
  */
-static void
-handle_iteration(fd_selector s) {
-    int n = s->max_fd;
+static selector_status
+handle_iteration(fd_selector s, const nfds_t nfds, int ready) {
+    selector_status ret = SELECTOR_SUCCESS;
     struct selector_key key = {
         .s = s,
     };
 
-    for (int i = 0; i <= n; i++) {
-        struct item *item = s->fds + i;
-        if(ITEM_USED(item)) {
-            key.fd   = item->fd;
-            key.data = item->data;
-            if(FD_ISSET(item->fd, &s->slave_r)) {
-                if(OP_READ & item->interest) {
-                    if(0 == item->handler->handle_read) {
-                        assert(("OP_READ arrived but no handler. bug!" == 0));
-                    } else {
-                        item->handler->handle_read(&key);
-                    }
+    for (nfds_t i = 0; i < nfds && ready > 0; i++) {
+        const short revents = s->slave_fds[i].revents;
+        if(revents == 0) {
+            continue;
+        }
+        ready--;
+
+        const int fd = s->slave_fds[i].fd;
+        if(revents & POLLNVAL) {
+            fprintf(stderr, "Bad descriptor detected: %d\n", fd);
+            errno = EBADF;
+            ret   = SELECTOR_IO;
+            continue;
+        }
+
+        struct item *item = s->fds + fd;
+        if(!ITEM_USED(item)) {
+            continue;
+        }
+
+        if(revents & (POLLIN | POLLERR | POLLHUP)) {
+            if(OP_READ & item->interest) {
+                if(NULL == item->handler->handle_read) {
+                    assert(0 && "OP_READ arrived but no handler. bug!");
+                } else {
+                    key.fd   = item->fd;
+                    key.data = item->data;
+                    item->handler->handle_read(&key);
                 }
             }
-            if(FD_ISSET(i, &s->slave_w)) {
-                if(OP_WRITE & item->interest) {
-                    if(0 == item->handler->handle_write) {
-                        assert(("OP_WRITE arrived but no handler. bug!" == 0));
-                    } else {
-                        item->handler->handle_write(&key);
-                    }
+        }
+
+        // re-obtener item por si handle_read desregistró el fd o provocó realloc
+        item = s->fds + fd;
+        if(!ITEM_USED(item)) {
+            continue;
+        }
+
+        if(revents & (POLLOUT | POLLERR | POLLHUP)) {
+            if(OP_WRITE & item->interest) {
+                if(NULL == item->handler->handle_write) {
+                    assert(0 && "OP_WRITE arrived but no handler. bug!");
+                } else {
+                    key.fd   = item->fd;
+                    key.data = item->data;
+                    item->handler->handle_write(&key);
                 }
             }
         }
     }
+
+    return ret;
 }
 
 static void
@@ -486,29 +575,36 @@ handle_block_notifications(fd_selector s) {
         .s = s,
     };
     pthread_mutex_lock(&s->resolution_mutex);
-    struct blocking_job* j = s->resolution_jobs;
-    while (j != NULL) {
+    struct blocking_job *j = s->resolution_jobs;
+    s->resolution_jobs = NULL;
+    pthread_mutex_unlock(&s->resolution_mutex);
 
-        struct item* item = s->fds + j->fd;
-        if (ITEM_USED(item)) {
-            key.fd = item->fd;
-            key.data = item->data;
-            item->handler->handle_block(&key);
+    while (j != NULL) {
+        if(j->fd >= 0 && (size_t)j->fd < s->fd_size) {
+            struct item *item = s->fds + j->fd;
+            if (ITEM_USED(item) && item->handler->handle_block != NULL) {
+                key.fd   = item->fd;
+                key.data = item->data;
+                item->handler->handle_block(&key);
+            }
         }
 
-        struct blocking_job* aux = j;
+        struct blocking_job *aux = j;
         j = j->next;
         free(aux);
     }
-    s->resolution_jobs = 0;
-    pthread_mutex_unlock(&s->resolution_mutex);
 }
 
 
 selector_status
-selector_notify_block(fd_selector  s,
-                 const int    fd) {
+selector_notify_block(fd_selector s,
+                      const int   fd) {
     selector_status ret = SELECTOR_SUCCESS;
+
+    if(s == NULL || INVALID_FD(fd)) {
+        ret = SELECTOR_IARGS;
+        goto finally;
+    }
 
     // TODO(juan): usar un pool
     struct blocking_job *job = malloc(sizeof(*job));
@@ -516,8 +612,9 @@ selector_notify_block(fd_selector  s,
         ret = SELECTOR_ENOMEM;
         goto finally;
     }
-    job->s  = s;
-    job->fd = fd;
+    job->s    = s;
+    job->fd   = fd;
+    job->data = NULL;
 
     // encolamos en el selector los resultados
     pthread_mutex_lock(&s->resolution_mutex);
@@ -536,39 +633,42 @@ selector_status
 selector_select(fd_selector s) {
     selector_status ret = SELECTOR_SUCCESS;
 
-    memcpy(&s->slave_r, &s->master_r, sizeof(s->slave_r));
-    memcpy(&s->slave_w, &s->master_w, sizeof(s->slave_w));
+    if(NULL == s) {
+        return SELECTOR_IARGS;
+    }
+
+    const nfds_t slave_nfds = s->master_nfds;
+    if(slave_nfds > s->slave_cap) {
+        const size_t new_cap = s->fd_size;
+        struct pollfd *tmp = realloc(s->slave_fds, new_cap * sizeof(*s->slave_fds));
+        if(NULL == tmp) {
+            ret = SELECTOR_ENOMEM;
+            goto finally;
+        }
+        s->slave_fds = tmp;
+        s->slave_cap = new_cap;
+    }
+    if(slave_nfds > 0) {
+        memcpy(s->slave_fds, s->master_fds, slave_nfds * sizeof(*s->slave_fds));
+    }
     memcpy(&s->slave_t, &s->master_t, sizeof(s->slave_t));
 
     s->selector_thread = pthread_self();
 
-    int fds = pselect(s->max_fd + 1, &s->slave_r, &s->slave_w, 0, &s->slave_t,
-                      &emptyset);
+    int fds = ppoll(slave_nfds > 0 ? s->slave_fds : NULL,
+                    slave_nfds, &s->slave_t, &emptyset);
     if(-1 == fds) {
         switch(errno) {
             case EAGAIN:
             case EINTR:
                 // si una señal nos interrumpio. ok!
                 break;
-            case EBADF:
-                // ayuda a encontrar casos donde se cierran los fd pero no
-                // se desregistraron
-                for(int i = 0 ; i < s->max_fd; i++) {
-                    if(FD_ISSET(i, &s->master_r)|| FD_ISSET(i, &s->master_w)) {
-                        if(-1 == fcntl(i, F_GETFD, 0)) {
-                            fprintf(stderr, "Bad descriptor detected: %d\n", i);
-                        }
-                    }
-                }
-                ret = SELECTOR_IO;
-                break;
             default:
                 ret = SELECTOR_IO;
                 goto finally;
-
         }
-    } else {
-        handle_iteration(s);
+    } else if(fds > 0) {
+        ret = handle_iteration(s, slave_nfds, fds);
     }
     if(ret == SELECTOR_SUCCESS) {
         handle_block_notifications(s);
@@ -580,7 +680,7 @@ finally:
 int
 selector_fd_set_nio(const int fd) {
     int ret = 0;
-    int flags = fcntl(fd, F_GETFD, 0);
+    int flags = fcntl(fd, F_GETFL, 0);
     if(flags == -1) {
         ret = -1;
     } else {
