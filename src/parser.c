@@ -60,7 +60,7 @@ parser_feed(struct parser *p, const uint8_t c) {
         const int when = state[i].when;
         if (state[i].when <= 0xFF) {
             matched = (c == when);
-        } else if(state[i].when == ANY) {
+        } else if(state[i].when == (int)ANY) {
             matched = true;
         } else if(state[i].when > 0xFF) {
             matched = (type & when);
@@ -82,7 +82,7 @@ parser_feed(struct parser *p, const uint8_t c) {
 }
 
 
-static const unsigned classes[0xFF] = {0x00};
+static const unsigned classes[0x100] = {0x00};
 
 const unsigned *
 parser_no_classes(void) {
