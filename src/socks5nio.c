@@ -2,6 +2,7 @@
  * socks5nio.c - controla el flujo de un proxy SOCKSv5 (sockets no bloqueantes)
  */
 #include <errno.h>
+#include <fcntl.h>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <stdint.h>
@@ -197,7 +198,17 @@ static const unsigned max_pool  = 50;
 static unsigned       pool_size = 0;
 static struct socks5 *pool      = NULL;
 
+/** FD de reserva (/dev/null) para drenar conexiones ante EMFILE/ENFILE */
+static int idle_fd = -1;
+
 static const struct state_definition client_statbl[ERROR + 1];
+
+void
+socksv5_init(void) {
+    if (idle_fd == -1) {
+        idle_fd = open("/dev/null", O_RDONLY | O_CLOEXEC);
+    }
+}
 
 static struct socks5 *
 socks5_new(const int client_fd) {
@@ -303,6 +314,10 @@ socksv5_pool_destroy(void) {
     }
     pool      = NULL;
     pool_size = 0;
+    if (idle_fd >= 0) {
+        close(idle_fd);
+        idle_fd = -1;
+    }
 }
 
 /** Obtiene el struct (socks5 *) desde la llave de selección */
@@ -332,7 +347,22 @@ socksv5_passive_accept(struct selector_key *key) {
 
     const int client = accept(key->fd, (struct sockaddr *)&client_addr, &client_addr_len);
     if (client == -1) {
+        if ((errno == EMFILE || errno == ENFILE) && idle_fd >= 0) {
+            // Liberar temporalmente el FD de reserva para drenar y descartar la
+            // conexión entrante, evitando busy-loop en ppoll() sobre el socket pasivo.
+            close(idle_fd);
+            idle_fd = -1;
+            const int extra = accept(key->fd, NULL, NULL);
+            if (extra >= 0) {
+                close(extra);
+            }
+            idle_fd = open("/dev/null", O_RDONLY | O_CLOEXEC);
+        }
         goto fail;
+    }
+    if (idle_fd == -1) {
+        // Recuperar el FD de reserva si previamente no pudo reabrirse
+        idle_fd = open("/dev/null", O_RDONLY | O_CLOEXEC);
     }
     if (selector_fd_set_nio(client) == -1) {
         goto fail;
@@ -595,6 +625,13 @@ request_reply(struct selector_key *key, struct socks5 *s, const uint8_t rep) {
         && getsockname(s->origin_fd, (struct sockaddr *)&bnd, &bnd_len) == 0) {
         bnd_ptr = (const struct sockaddr *)&bnd;
     }
+
+    // Ya definido el resultado final, liberar la lista DNS para no retenerla en COPY
+    if (s->origin_resolution != NULL) {
+        freeaddrinfo(s->origin_resolution);
+        s->origin_resolution = NULL;
+    }
+    s->origin_current = NULL;
 
     s->reply_status = rep;
     logger_access(s->authenticated ? s->username : NULL,

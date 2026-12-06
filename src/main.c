@@ -167,6 +167,14 @@ main(const int argc, char **argv) {
     sigaction(SIGTERM, &sa, NULL);
     sigaction(SIGINT, &sa, NULL);
 
+    // Bloquear SIGTERM/SIGINT fuera de ppoll() para evitar la carrera entre
+    // chequear `!done` y entrar a ppoll() (que las desbloquea atómicamente).
+    sigset_t term_set;
+    sigemptyset(&term_set);
+    sigaddset(&term_set, SIGTERM);
+    sigaddset(&term_set, SIGINT);
+    sigprocmask(SIG_BLOCK, &term_set, NULL);
+
     const struct selector_init conf = {
         .signal = SIGALRM,
         .select_timeout = {
@@ -190,6 +198,7 @@ main(const int argc, char **argv) {
     // Vaciar el buffer de stdio antes de pasar STDOUT_FILENO a write(2) no bloqueante
     fflush(stdout);
     logger_init(selector);
+    socksv5_init();
 
     const struct fd_handler socksv5 = {
         .handle_read  = socksv5_passive_accept,

@@ -69,7 +69,7 @@ logger_mark_broken(void) {
  */
 static bool
 logger_flush(void) {
-    while (!broken && buffer_can_read(&log_buffer)) {
+    while (!broken && log_buffer.data != NULL && buffer_can_read(&log_buffer)) {
         size_t   n;
         uint8_t *ptr = buffer_read_ptr(&log_buffer, &n);
         ssize_t  w   = write(STDOUT_FILENO, ptr, n);
@@ -140,7 +140,7 @@ logger_close(void) {
     }
     // vuelco final best-effort sin bloquear (stdout sigue en O_NONBLOCK)
     logger_flush();
-    if (buffer_can_read(&log_buffer)) {
+    if (log_buffer.data != NULL && buffer_can_read(&log_buffer)) {
         for (unsigned i = pending_lines(); i > 0; i--) {
             metrics_log_dropped();
         }

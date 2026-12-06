@@ -97,11 +97,15 @@ users_add(const char *username, const char *password) {
         if (new_cap < entry_cap || new_cap > SIZE_MAX / sizeof(*entries)) {
             return USERS_ENOMEM;
         }
-        struct user_entry *tmp = realloc(entries, new_cap * sizeof(*entries));
+        struct user_entry *tmp = calloc(new_cap, sizeof(*entries));
         if (tmp == NULL) {
             return USERS_ENOMEM;
         }
-        memset(tmp + entry_cap, 0, (new_cap - entry_cap) * sizeof(*entries));
+        if (entries != NULL) {
+            memcpy(tmp, entries, entry_count * sizeof(*entries));
+            secure_zero(entries, entry_cap * sizeof(*entries));
+            free(entries);
+        }
         entries   = tmp;
         entry_cap = new_cap;
     }

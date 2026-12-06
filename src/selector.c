@@ -113,6 +113,7 @@ struct item {
     const fd_handler   *handler;
     void               *data;
     size_t              poll_idx;
+    uint64_t            generation;
 };
 
 /* tarea bloqueante */
@@ -152,7 +153,12 @@ struct fdselector {
 
     /** copia de master_fds usada durante ppoll() e iteración de callbacks */
     struct pollfd  *slave_fds;
+    /** generación de cada entrada en slave_fds para ignorar FDs reutilizados */
+    uint64_t       *slave_gen;
     size_t          slave_cap;
+
+    /** contador monotónico de registros */
+    uint64_t        next_generation;
 
     /** timeout prototípico para usar en ppoll() */
     struct timespec master_t;
@@ -160,7 +166,7 @@ struct fdselector {
     struct timespec slave_t;
 
     // notificaciones entre blocking jobs y el selector
-    volatile pthread_t      selector_thread;
+    pthread_t               selector_thread;
     /** protege el acceso a resolution_jobs */
     pthread_mutex_t         resolution_mutex;
     /**
@@ -381,6 +387,8 @@ selector_destroy(fd_selector s) {
         s->master_nfds = 0;
         free(s->slave_fds);
         s->slave_fds   = NULL;
+        free(s->slave_gen);
+        s->slave_gen   = NULL;
         s->slave_cap   = 0;
         pthread_mutex_destroy(&s->resolution_mutex);
         free(s);
@@ -416,10 +424,11 @@ selector_register(fd_selector        s,
         ret = SELECTOR_FDINUSE;
         goto finally;
     } else {
-        item->fd       = fd;
-        item->handler  = handler;
-        item->interest = interest;
-        item->data     = data;
+        item->fd         = fd;
+        item->handler    = handler;
+        item->interest   = interest;
+        item->data       = data;
+        item->generation = ++s->next_generation;
 
         // actualizo colaterales
         if(fd > s->max_fd) {
@@ -522,7 +531,8 @@ handle_iteration(fd_selector s, const nfds_t nfds, int ready) {
         }
         ready--;
 
-        const int fd = s->slave_fds[i].fd;
+        const int      fd  = s->slave_fds[i].fd;
+        const uint64_t gen = s->slave_gen[i];
         if(revents & POLLNVAL) {
             fprintf(stderr, "Bad descriptor detected: %d\n", fd);
             errno = EBADF;
@@ -531,7 +541,7 @@ handle_iteration(fd_selector s, const nfds_t nfds, int ready) {
         }
 
         struct item *item = s->fds + fd;
-        if(!ITEM_USED(item)) {
+        if(!ITEM_USED(item) || item->generation != gen) {
             continue;
         }
 
@@ -547,9 +557,9 @@ handle_iteration(fd_selector s, const nfds_t nfds, int ready) {
             }
         }
 
-        // re-obtener item por si handle_read desregistró el fd o provocó realloc
+        // re-obtener item por si handle_read desregistró/reutilizó el fd o provocó realloc
         item = s->fds + fd;
-        if(!ITEM_USED(item)) {
+        if(!ITEM_USED(item) || item->generation != gen) {
             continue;
         }
 
@@ -620,10 +630,11 @@ selector_notify_block(fd_selector s,
     pthread_mutex_lock(&s->resolution_mutex);
     job->next = s->resolution_jobs;
     s->resolution_jobs = job;
+    const pthread_t target = s->selector_thread;
     pthread_mutex_unlock(&s->resolution_mutex);
 
     // notificamos al hilo principal
-    pthread_kill(s->selector_thread, conf.signal);
+    pthread_kill(target, conf.signal);
 
 finally:
     return ret;
@@ -646,14 +657,25 @@ selector_select(fd_selector s) {
             goto finally;
         }
         s->slave_fds = tmp;
+        uint64_t *tmp_gen = realloc(s->slave_gen, new_cap * sizeof(*s->slave_gen));
+        if(NULL == tmp_gen) {
+            ret = SELECTOR_ENOMEM;
+            goto finally;
+        }
+        s->slave_gen = tmp_gen;
         s->slave_cap = new_cap;
     }
     if(slave_nfds > 0) {
         memcpy(s->slave_fds, s->master_fds, slave_nfds * sizeof(*s->slave_fds));
+        for(nfds_t i = 0; i < slave_nfds; i++) {
+            s->slave_gen[i] = s->fds[s->slave_fds[i].fd].generation;
+        }
     }
     memcpy(&s->slave_t, &s->master_t, sizeof(s->slave_t));
 
+    pthread_mutex_lock(&s->resolution_mutex);
     s->selector_thread = pthread_self();
+    pthread_mutex_unlock(&s->resolution_mutex);
 
     int fds = ppoll(slave_nfds > 0 ? s->slave_fds : NULL,
                     slave_nfds, &s->slave_t, &emptyset);

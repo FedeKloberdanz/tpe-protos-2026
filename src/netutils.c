@@ -13,11 +13,14 @@
 extern const char *
 sockaddr_to_human(char *buff, const size_t buffsize,
                   const struct sockaddr *addr) {
-    if(addr == 0) {
-        strncpy(buff, "null", buffsize);
+    if(buffsize == 0) {
         return buff;
     }
-    in_port_t port;
+    if(addr == 0) {
+        snprintf(buff, buffsize, "null");
+        return buff;
+    }
+    in_port_t port = 0;
     void *p = 0x00;
     bool handled = false;
 
@@ -34,22 +37,21 @@ sockaddr_to_human(char *buff, const size_t buffsize,
             break;
     }
     if(handled) {
-        if (inet_ntop(addr->sa_family, p,  buff, buffsize) == 0) {
-            strncpy(buff, "unknown ip", buffsize);
-            buff[buffsize - 1] = 0;
+        if (inet_ntop(addr->sa_family, p, buff, buffsize) == 0) {
+            snprintf(buff, buffsize, "unknown ip");
         }
     } else {
-        strncpy(buff, "unknown", buffsize);
+        snprintf(buff, buffsize, "unknown");
     }
 
-    strncat(buff, ":", buffsize);
-    buff[buffsize - 1] = 0;
     const size_t len = strlen(buff);
-
-    if(handled) {
-        snprintf(buff + len, buffsize - len, "%d", ntohs(port));
+    if(len + 1 < buffsize) {
+        if(handled) {
+            snprintf(buff + len, buffsize - len, ":%u", (unsigned)ntohs(port));
+        } else {
+            snprintf(buff + len, buffsize - len, ":");
+        }
     }
-    buff[buffsize - 1] = 0;
 
     return buff;
 }
