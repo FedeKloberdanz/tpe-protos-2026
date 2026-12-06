@@ -1,105 +1,166 @@
 /**
- * main.c - servidor proxy socks concurrente
+ * main.c - servidor proxy SOCKSv5 concurrente no bloqueante
  *
- * Interpreta los argumentos de línea de comandos, y monta un socket
- * pasivo.
- *
- * Todas las conexiones entrantes se manejarán en éste hilo.
- *
- * Se descargará en otro hilos las operaciones bloqueantes (resolución de
- * DNS utilizando getaddrinfo), pero toda esa complejidad está oculta en
- * el selector.
+ * Interpreta los argumentos de línea de comandos POSIX, inicializa el almacén
+ * de usuarios y monta sockets pasivos (IPv4 / IPv6) sobre el selector.
  */
-#include <stdio.h>
-#include <string.h>
-#include <stdlib.h>
-#include <limits.h>
 #include <errno.h>
-#include <signal.h>
-
-#include <unistd.h>
-#include <sys/types.h>   // socket
-#include <sys/socket.h>  // socket
+#include <netdb.h>
 #include <netinet/in.h>
-#include <netinet/tcp.h>
+#include <signal.h>
+#include <stdbool.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/types.h>
+#include <unistd.h>
 
-#include "socks5.h"
+#include "args.h"
+#include "netutils.h"
 #include "selector.h"
 #include "socks5nio.h"
+#include "users.h"
 
-static bool done = false;
+#define MAX_PASSIVE_FDS 8
+
+static volatile sig_atomic_t done = 0;
 
 static void
-sigterm_handler(const int signal) {
-    printf("signal %d, cleaning up and exiting\n",signal);
-    done = true;
+sigterm_handler(const int sig) {
+    (void)sig;
+    done = 1;
+}
+
+static int
+bind_passive_sockets(const char *addr, unsigned short port, int *fds, size_t max_fds) {
+    char port_str[16];
+    snprintf(port_str, sizeof(port_str), "%u", (unsigned)port);
+
+    struct addrinfo hints;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family   = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_flags    = AI_PASSIVE;
+    hints.ai_protocol = IPPROTO_TCP;
+
+    struct addrinfo *res = NULL;
+    const int gai_err    = getaddrinfo(addr, port_str, &hints, &res);
+    if (gai_err != 0) {
+        fprintf(stderr, "unable to resolve %s:%u: %s\n", addr, (unsigned)port,
+                gai_strerror(gai_err));
+        return -1;
+    }
+
+    const bool single_result = (res != NULL && res->ai_next == NULL);
+    int        count         = 0;
+    int        last_errno    = 0;
+
+    for (struct addrinfo *rp = res; rp != NULL && (size_t)count < max_fds; rp = rp->ai_next) {
+        const int fd = socket(rp->ai_family, rp->ai_socktype, rp->ai_protocol);
+        if (fd < 0) {
+            last_errno = errno;
+            continue;
+        }
+
+        const int reuse = 1;
+        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
+
+        if (rp->ai_family == AF_INET6) {
+            int v6only = 1;
+            if (single_result && rp->ai_addrlen >= sizeof(struct sockaddr_in6)) {
+                const struct sockaddr_in6 *sin6 = (const struct sockaddr_in6 *)rp->ai_addr;
+                if (IN6_IS_ADDR_UNSPECIFIED(&sin6->sin6_addr)) {
+                    // Wildcard "::" único: habilitar dual-stack IPv4+IPv6
+                    v6only = 0;
+                }
+            }
+            setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &v6only, sizeof(v6only));
+        }
+
+        if (bind(fd, rp->ai_addr, rp->ai_addrlen) < 0) {
+            last_errno = errno;
+            close(fd);
+            continue;
+        }
+
+        if (listen(fd, SOMAXCONN) < 0) {
+            last_errno = errno;
+            close(fd);
+            continue;
+        }
+
+        if (selector_fd_set_nio(fd) == -1) {
+            last_errno = errno;
+            close(fd);
+            continue;
+        }
+
+        char human[SOCKADDR_TO_HUMAN_MIN];
+        fprintf(stdout, "Listening on TCP %s\n",
+                sockaddr_to_human(human, sizeof(human), rp->ai_addr));
+        fflush(stdout);
+
+        fds[count++] = fd;
+    }
+
+    freeaddrinfo(res);
+
+    if (count == 0) {
+        errno = (last_errno != 0) ? last_errno : EADDRNOTAVAIL;
+    }
+    return count;
 }
 
 int
-main(const int argc, const char **argv) {
-    unsigned port = 1080;
+main(const int argc, char **argv) {
+    struct socks5args args;
+    parse_args(argc, argv, &args);
 
-    if(argc == 1) {
-        // utilizamos el default
-    } else if(argc == 2) {
-        char *end     = 0;
-        const long sl = strtol(argv[1], &end, 10);
-
-        if (end == argv[1]|| '\0' != *end 
-           || ((LONG_MIN == sl || LONG_MAX == sl) && ERANGE == errno)
-           || sl < 0 || sl > USHRT_MAX) {
-            fprintf(stderr, "port should be an integer: %s\n", argv[1]);
-            return 1;
-        }
-        port = sl;
-    } else {
-        fprintf(stderr, "Usage: %s <port>\n", argv[0]);
-        return 1;
-    }
-
-    // no tenemos nada que leer de stdin
+    // No tenemos nada que leer de stdin
     close(0);
 
-    const char       *err_msg = NULL;
-    selector_status   ss      = SELECTOR_SUCCESS;
-    fd_selector selector      = NULL;
+    // Ignorar SIGPIPE para manejar cierres abruptos de clientes con EPIPE
+    signal(SIGPIPE, SIG_IGN);
 
-    struct sockaddr_in addr;
-    memset(&addr, 0, sizeof(addr));
-    addr.sin_family      = AF_INET;
-    addr.sin_addr.s_addr = htonl(INADDR_ANY);
-    addr.sin_port        = htons(port);
+    int             ret                  = 0;
+    const char     *err_msg              = NULL;
+    selector_status ss                   = SELECTOR_SUCCESS;
+    fd_selector     selector             = NULL;
+    bool            selector_initialized = false;
+    int             server_fds[MAX_PASSIVE_FDS];
+    int             n_servers            = 0;
 
-    const int server = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-    if(server < 0) {
-        err_msg = "unable to create socket";
+    users_init();
+    for (int i = 0; i < MAX_USERS && args.users[i].name != NULL; i++) {
+        const enum users_status us = users_add(args.users[i].name, args.users[i].pass);
+        if (us != USERS_OK) {
+            fprintf(stderr, "error registering user '%s' (code %d)\n",
+                    args.users[i].name, (int)us);
+            ret = 1;
+            goto finally;
+        }
+    }
+
+    n_servers = bind_passive_sockets(args.socks_addr, args.socks_port,
+                                     server_fds, MAX_PASSIVE_FDS);
+    if (n_servers < 0) {
+        // Error ya reportado por getaddrinfo
+        ret = 1;
+        goto finally;
+    }
+    if (n_servers == 0) {
+        err_msg = "unable to bind/listen passive socket";
         goto finally;
     }
 
-    fprintf(stdout, "Listening on TCP port %d\n", port);
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = sigterm_handler;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGTERM, &sa, NULL);
+    sigaction(SIGINT, &sa, NULL);
 
-    // man 7 ip. no importa reportar nada si falla.
-    setsockopt(server, SOL_SOCKET, SO_REUSEADDR, &(int){ 1 }, sizeof(int));
-
-    if(bind(server, (struct sockaddr*) &addr, sizeof(addr)) < 0) {
-        err_msg = "unable to bind socket";
-        goto finally;
-    }
-
-    if (listen(server, 20) < 0) {
-        err_msg = "unable to listen";
-        goto finally;
-    }
-
-    // registrar sigterm es útil para terminar el programa normalmente.
-    // esto ayuda mucho en herramientas como valgrind.
-    signal(SIGTERM, sigterm_handler);
-    signal(SIGINT,  sigterm_handler);
-
-    if(selector_fd_set_nio(server) == -1) {
-        err_msg = "getting server socket flags";
-        goto finally;
-    }
     const struct selector_init conf = {
         .signal = SIGALRM,
         .select_timeout = {
@@ -107,60 +168,66 @@ main(const int argc, const char **argv) {
             .tv_nsec = 0,
         },
     };
-    if(0 != selector_init(&conf)) {
+    ss = selector_init(&conf);
+    if (SELECTOR_SUCCESS != ss) {
         err_msg = "initializing selector";
         goto finally;
     }
+    selector_initialized = true;
 
     selector = selector_new(1024);
-    if(selector == NULL) {
+    if (selector == NULL) {
         err_msg = "unable to create selector";
         goto finally;
     }
+
     const struct fd_handler socksv5 = {
-        .handle_read       = socksv5_passive_accept,
-        .handle_write      = NULL,
-        .handle_close      = NULL, // nada que liberar
+        .handle_read  = socksv5_passive_accept,
+        .handle_write = NULL,
+        .handle_close = NULL,
     };
-    ss = selector_register(selector, server, &socksv5,
-                                              OP_READ, NULL);
-    if(ss != SELECTOR_SUCCESS) {
-        err_msg = "registering fd";
-        goto finally;
+
+    for (int i = 0; i < n_servers; i++) {
+        ss = selector_register(selector, server_fds[i], &socksv5, OP_READ, NULL);
+        if (ss != SELECTOR_SUCCESS) {
+            err_msg = "registering passive fd";
+            goto finally;
+        }
     }
-    for(;!done;) {
-        err_msg = NULL;
+
+    for (; !done;) {
         ss = selector_select(selector);
-        if(ss != SELECTOR_SUCCESS) {
+        if (ss != SELECTOR_SUCCESS) {
             err_msg = "serving";
             goto finally;
         }
     }
-    if(err_msg == NULL) {
-        err_msg = "closing";
-    }
 
-    int ret = 0;
 finally:
-    if(ss != SELECTOR_SUCCESS) {
-        fprintf(stderr, "%s: %s\n", (err_msg == NULL) ? "": err_msg,
-                                  ss == SELECTOR_IO
-                                      ? strerror(errno)
-                                      : selector_error(ss));
+    if (ss != SELECTOR_SUCCESS) {
+        fprintf(stderr, "%s: %s\n", (err_msg == NULL) ? "" : err_msg,
+                ss == SELECTOR_IO ? strerror(errno) : selector_error(ss));
         ret = 2;
-    } else if(err_msg) {
+    } else if (err_msg != NULL) {
         perror(err_msg);
         ret = 1;
     }
-    if(selector != NULL) {
+
+    if (selector != NULL) {
         selector_destroy(selector);
     }
-    selector_close();
+    if (selector_initialized) {
+        selector_close();
+    }
 
     socksv5_pool_destroy();
+    users_destroy();
 
-    if(server >= 0) {
-        close(server);
+    for (int i = 0; i < n_servers; i++) {
+        if (server_fds[i] >= 0) {
+            close(server_fds[i]);
+        }
     }
+
     return ret;
 }

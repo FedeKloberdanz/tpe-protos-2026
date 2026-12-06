@@ -4,6 +4,19 @@ CHECK_CFLAGS := $(shell pkg-config --cflags check)
 CHECK_LIBS   := $(shell pkg-config --libs check)
 
 BUILD_DIR    := build
+TARGET       := socks5d
+
+SERVER_OBJS := \
+	$(BUILD_DIR)/main.o \
+	$(BUILD_DIR)/args.o \
+	$(BUILD_DIR)/selector.o \
+	$(BUILD_DIR)/stm.o \
+	$(BUILD_DIR)/buffer.o \
+	$(BUILD_DIR)/netutils.o \
+	$(BUILD_DIR)/users.o \
+	$(BUILD_DIR)/hello.o \
+	$(BUILD_DIR)/auth.o \
+	$(BUILD_DIR)/socks5nio.o
 
 TESTS := \
 	$(BUILD_DIR)/buffer_test \
@@ -11,9 +24,17 @@ TESTS := \
 	$(BUILD_DIR)/parser_test \
 	$(BUILD_DIR)/parser_utils_test \
 	$(BUILD_DIR)/selector_test \
-	$(BUILD_DIR)/stm_test
+	$(BUILD_DIR)/stm_test \
+	$(BUILD_DIR)/users_test \
+	$(BUILD_DIR)/hello_test \
+	$(BUILD_DIR)/auth_test
 
-.PHONY: test clean
+.PHONY: all test clean
+
+all: $(TARGET)
+
+$(TARGET): $(SERVER_OBJS)
+	$(CC) $(CFLAGS) $^ -o $@
 
 test: $(TESTS)
 	@set -e; for t in $(TESTS); do \
@@ -31,15 +52,25 @@ $(BUILD_DIR)/%.o: src/%.c | $(BUILD_DIR)
 	$(CC) $(CFLAGS) -c $< -o $@
 
 # Header dependencies
+$(BUILD_DIR)/args.o: src/args.h
+$(BUILD_DIR)/auth.o: src/auth.h src/buffer.h
+$(BUILD_DIR)/auth_test.o: src/auth.h src/buffer.h src/tests.h
 $(BUILD_DIR)/buffer.o: src/buffer.h
+$(BUILD_DIR)/hello.o: src/hello.h src/buffer.h
+$(BUILD_DIR)/hello_test.o: src/hello.h src/buffer.h src/tests.h
+$(BUILD_DIR)/main.o: src/args.h src/netutils.h src/selector.h src/socks5nio.h src/users.h
 $(BUILD_DIR)/netutils.o: src/netutils.h src/buffer.h
 $(BUILD_DIR)/netutils_test.o: src/netutils.h src/buffer.h
 $(BUILD_DIR)/parser.o: src/parser.h
 $(BUILD_DIR)/parser_test.o: src/parser.h
 $(BUILD_DIR)/parser_utils.o: src/parser_utils.h src/parser.h
 $(BUILD_DIR)/parser_utils_test.o: src/parser_utils.h src/parser.h
+$(BUILD_DIR)/selector.o: src/selector.h
+$(BUILD_DIR)/socks5nio.o: src/socks5nio.h src/auth.h src/buffer.h src/hello.h src/netutils.h src/selector.h src/stm.h src/users.h
 $(BUILD_DIR)/stm.o: src/stm.h
 $(BUILD_DIR)/stm_test.o: src/stm.h src/selector.h
+$(BUILD_DIR)/users.o: src/users.h
+$(BUILD_DIR)/users_test.o: src/users.h
 
 # buffer_test.c and selector_test.c #include their respective .c files directly
 $(BUILD_DIR)/buffer_test: src/buffer_test.c src/buffer.c src/buffer.h | $(BUILD_DIR)
@@ -60,5 +91,14 @@ $(BUILD_DIR)/parser_utils_test: $(BUILD_DIR)/parser_utils_test.o $(BUILD_DIR)/pa
 $(BUILD_DIR)/stm_test: $(BUILD_DIR)/stm_test.o $(BUILD_DIR)/stm.o | $(BUILD_DIR)
 	$(CC) $(CFLAGS) $^ -o $@ $(CHECK_LIBS)
 
+$(BUILD_DIR)/users_test: $(BUILD_DIR)/users_test.o $(BUILD_DIR)/users.o | $(BUILD_DIR)
+	$(CC) $(CFLAGS) $^ -o $@ $(CHECK_LIBS)
+
+$(BUILD_DIR)/hello_test: $(BUILD_DIR)/hello_test.o $(BUILD_DIR)/hello.o $(BUILD_DIR)/buffer.o | $(BUILD_DIR)
+	$(CC) $(CFLAGS) $^ -o $@ $(CHECK_LIBS)
+
+$(BUILD_DIR)/auth_test: $(BUILD_DIR)/auth_test.o $(BUILD_DIR)/auth.o $(BUILD_DIR)/buffer.o | $(BUILD_DIR)
+	$(CC) $(CFLAGS) $^ -o $@ $(CHECK_LIBS)
+
 clean:
-	rm -rf $(BUILD_DIR) src/*.o *_test
+	rm -rf $(BUILD_DIR) $(TARGET) src/*.o *_test

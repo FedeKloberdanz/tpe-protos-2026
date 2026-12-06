@@ -11,15 +11,15 @@ static unsigned short
 port(const char* s)
 {
     char* end = 0;
+    errno = 0;
     const long sl = strtol(s, &end, 10);
 
     if (end == s || '\0' != *end
         || ((LONG_MIN == sl || LONG_MAX == sl) && ERANGE == errno)
-        || sl < 0 || sl > USHRT_MAX)
+        || sl < 1 || sl > USHRT_MAX)
     {
-        fprintf(stderr, "port should in in the range of 1-65536: %s\n", s);
+        fprintf(stderr, "port should be in the range of 1-65535: %s\n", s);
         exit(1);
-        return 1;
     }
     return (unsigned short)sl;
 }
@@ -45,9 +45,8 @@ user(char* s, struct users* user)
 static void
 version(void)
 {
-    fprintf(stderr, "socks5v version 0.0\n"
-            "ITBA Protocolos de Comunicación 2025/1 -- Grupo X\n"
-            "AQUI VA LA LICENCIA\n");
+    fprintf(stderr, "socks5d version 0.1\n"
+            "ITBA Protocolos de Comunicación 2026/2\n");
 }
 
 static void
@@ -60,13 +59,12 @@ usage(const char* progname)
             "   -l <SOCKS addr>  Dirección donde servirá el proxy SOCKS.\n"
             "   -L <conf  addr>  Dirección donde servirá el servicio de management.\n"
             "   -p <SOCKS port>  Puerto entrante conexiones SOCKS.\n"
-            "   -P <conf port>   Puerto entrante conexiones configuracion\n"
+            "   -P <conf port>   Puerto entrante conexiones configuracion.\n"
             "   -u <name>:<pass> Usuario y contraseña de usuario que puede usar el proxy. Hasta 10.\n"
-            "   -v               Imprime información sobre la versión versión y termina.\n"
-
+            "   -v               Imprime información sobre la versión y termina.\n"
             "\n",
             progname);
-    exit(1);
+    exit(0);
 }
 
 void
