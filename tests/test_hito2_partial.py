@@ -100,6 +100,13 @@ def expect_eof(sock):
     assert extra == b"", f"Se esperaba EOF pero se recibieron bytes extra: {extra!r}"
 
 
+def close_after_success(sock):
+    # Desde Hito 3, tras 0x05 0x00 / 0x01 0x00 el servidor queda esperando REQUEST.
+    # Cerramos escritura del cliente para verificar cierre limpio en REQUEST_READ.
+    sock.shutdown(socket.SHUT_WR)
+    expect_eof(sock)
+
+
 def build_auth(user: str, passwd: str) -> bytes:
     u = user.encode("utf-8")
     p = passwd.encode("utf-8")
@@ -121,7 +128,7 @@ def run_auth_suite():
             assert recv_exact(s, 2) == b"\x05\x02", "HELLO válido no respondió 0x05 0x02"
             send_byte_by_byte(s, build_auth("alice", "secret"))
             assert recv_exact(s, 2) == b"\x01\x00", "AUTH válido no respondió 0x01 0x00"
-            expect_eof(s)
+            close_after_success(s)
         print("[OK] 1. HELLO + AUTH válido (byte a byte)")
 
         # 2. Contraseña incorrecta (1 byte por vez)
@@ -181,7 +188,7 @@ def run_auth_suite():
         with connect_nodelay(host, port) as s:
             s.sendall(b"\x05\x01\x02" + build_auth("bob", "pass123"))
             assert recv_exact(s, 4) == b"\x05\x02\x01\x00", "Pipelining completo HELLO+AUTH falló"
-            expect_eof(s)
+            close_after_success(s)
         print("[OK] 7. Pipelining completo HELLO + AUTH en un solo envío")
 
         # 8. Pipelining parcial: HELLO + primeros 4 bytes de AUTH, luego resto byte a byte
@@ -191,7 +198,7 @@ def run_auth_suite():
             assert recv_exact(s, 2) == b"\x05\x02", "Pipelining parcial: fallo en HELLO"
             send_byte_by_byte(s, auth_pkt[4:])
             assert recv_exact(s, 2) == b"\x01\x00", "Pipelining parcial: fallo en AUTH"
-            expect_eof(s)
+            close_after_success(s)
         print("[OK] 8. Pipelining parcial HELLO + AUTH fragmentado")
 
         # 9. Concurrencia intercalada byte a byte entre 2 clientes simultáneos
@@ -217,7 +224,7 @@ def run_auth_suite():
                 time.sleep(BYTE_DELAY)
             assert recv_exact(s1, 2) == b"\x01\x00"
             assert recv_exact(s2, 2) == b"\x01\x01"
-            expect_eof(s1)
+            close_after_success(s1)
             expect_eof(s2)
         print("[OK] 9. Concurrencia intercalada byte a byte (2 clientes simultáneos)")
     finally:
@@ -234,7 +241,7 @@ def run_no_users_suite():
         with connect_nodelay(host, port) as s:
             send_byte_by_byte(s, b"\x05\x01\x00")
             assert recv_exact(s, 2) == b"\x05\x00", "Sin usuarios y solo 0x00 debió responder 0x05 0x00"
-            expect_eof(s)
+            close_after_success(s)
         print("[OK] 11. Sin usuarios + cliente ofrece solo 0x00 -> 0x05 0x00")
 
         # Sin usuarios pero cliente ofrece [0x00, 0x02] -> prioriza 0x02 y falla AUTH con 0x01
@@ -276,7 +283,7 @@ def run_ipv6_suite():
             assert recv_exact(s, 2) == b"\x05\x02"
             send_byte_by_byte(s, build_auth("alice", "secret"))
             assert recv_exact(s, 2) == b"\x01\x00"
-            expect_eof(s)
+            close_after_success(s)
         print("[OK] 14. Bind IPv6 (::1) + HELLO + AUTH válido byte a byte")
     finally:
         stop_server(proc)
