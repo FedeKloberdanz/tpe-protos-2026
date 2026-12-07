@@ -20,6 +20,7 @@
 #include "config.h"
 #include "logger.h"
 #include "metrics.h"
+#include "mgmt.h"
 #include "netutils.h"
 #include "selector.h"
 #include "socks5nio.h"
@@ -133,6 +134,8 @@ main(const int argc, char **argv) {
     bool            selector_initialized = false;
     int             server_fds[MAX_PASSIVE_FDS];
     int             n_servers            = 0;
+    int             mng_fds[MAX_PASSIVE_FDS];
+    int             n_mng                = 0;
 
     config_init();
     config_set_disectors_enabled(args.disectors_enabled);
@@ -157,6 +160,18 @@ main(const int argc, char **argv) {
     }
     if (n_servers == 0) {
         err_msg = "unable to bind/listen passive socket";
+        goto finally;
+    }
+
+    n_mng = bind_passive_sockets(args.mng_addr, args.mng_port,
+                                 mng_fds, MAX_PASSIVE_FDS);
+    if (n_mng < 0) {
+        // Error ya reportado por getaddrinfo
+        ret = 1;
+        goto finally;
+    }
+    if (n_mng == 0) {
+        err_msg = "unable to bind/listen management passive socket";
         goto finally;
     }
 
@@ -199,9 +214,16 @@ main(const int argc, char **argv) {
     fflush(stdout);
     logger_init(selector);
     socksv5_init();
+    mgmt_init();
 
     const struct fd_handler socksv5 = {
         .handle_read  = socksv5_passive_accept,
+        .handle_write = NULL,
+        .handle_close = NULL,
+    };
+
+    const struct fd_handler mgmt = {
+        .handle_read  = mgmt_passive_accept,
         .handle_write = NULL,
         .handle_close = NULL,
     };
@@ -210,6 +232,14 @@ main(const int argc, char **argv) {
         ss = selector_register(selector, server_fds[i], &socksv5, OP_READ, NULL);
         if (ss != SELECTOR_SUCCESS) {
             err_msg = "registering passive fd";
+            goto finally;
+        }
+    }
+
+    for (int i = 0; i < n_mng; i++) {
+        ss = selector_register(selector, mng_fds[i], &mgmt, OP_READ, NULL);
+        if (ss != SELECTOR_SUCCESS) {
+            err_msg = "registering management passive fd";
             goto finally;
         }
     }
@@ -241,12 +271,18 @@ finally:
         selector_close();
     }
 
+    mgmt_destroy();
     socksv5_pool_destroy();
     users_destroy();
 
     for (int i = 0; i < n_servers; i++) {
         if (server_fds[i] >= 0) {
             close(server_fds[i]);
+        }
+    }
+    for (int i = 0; i < n_mng; i++) {
+        if (mng_fds[i] >= 0) {
+            close(mng_fds[i]);
         }
     }
 
