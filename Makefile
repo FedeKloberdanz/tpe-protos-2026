@@ -1,5 +1,6 @@
 CC           := gcc
-CFLAGS       := -std=c11 -D_GNU_SOURCE -Wall -Wextra -pedantic -g -pthread -Isrc
+EXTRA_CFLAGS ?=
+CFLAGS       := -std=c11 -D_GNU_SOURCE -Wall -Wextra -pedantic -g -pthread -Isrc $(EXTRA_CFLAGS)
 CHECK_CFLAGS := $(shell pkg-config --cflags check)
 CHECK_LIBS   := $(shell pkg-config --libs check)
 
@@ -42,7 +43,7 @@ TESTS := \
 	$(BUILD_DIR)/request_test \
 	$(BUILD_DIR)/mgmt_parser_test
 
-.PHONY: all test clean
+.PHONY: all test clean sanitize
 
 all: $(TARGET) $(CLIENT_TARGET)
 
@@ -134,3 +135,6 @@ $(BUILD_DIR)/mgmt_parser_test: $(BUILD_DIR)/mgmt_parser_test.o $(BUILD_DIR)/mgmt
 
 clean:
 	rm -rf $(BUILD_DIR) $(TARGET) $(CLIENT_TARGET) src/*.o *_test
+
+sanitize: clean
+	$(MAKE) EXTRA_CFLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer" all test

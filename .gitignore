@@ -13,3 +13,4 @@ socks5ctl
 *.log
 *.tar.gz
 .DS_Store
+benchmarks/
