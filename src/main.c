@@ -60,6 +60,14 @@ bind_passive_sockets(const char *addr, unsigned short port, int *fds, size_t max
     int        count         = 0;
     int        last_errno    = 0;
 
+    struct bind_failure {
+        char        addr_str[SOCKADDR_TO_HUMAN_MIN];
+        const char *op;
+        int         err;
+    };
+    struct bind_failure failures[MAX_PASSIVE_FDS];
+    size_t              n_failures = 0;
+
     for (struct addrinfo *rp = res; rp != NULL && (size_t)count < max_fds; rp = rp->ai_next) {
         const int fd = socket(rp->ai_family, rp->ai_socktype, rp->ai_protocol);
         if (fd < 0) {
@@ -84,12 +92,26 @@ bind_passive_sockets(const char *addr, unsigned short port, int *fds, size_t max
 
         if (bind(fd, rp->ai_addr, rp->ai_addrlen) < 0) {
             last_errno = errno;
+            if (n_failures < MAX_PASSIVE_FDS) {
+                sockaddr_to_human(failures[n_failures].addr_str,
+                                  sizeof(failures[n_failures].addr_str), rp->ai_addr);
+                failures[n_failures].op  = "bind";
+                failures[n_failures].err = last_errno;
+                n_failures++;
+            }
             close(fd);
             continue;
         }
 
         if (listen(fd, SOMAXCONN) < 0) {
             last_errno = errno;
+            if (n_failures < MAX_PASSIVE_FDS) {
+                sockaddr_to_human(failures[n_failures].addr_str,
+                                  sizeof(failures[n_failures].addr_str), rp->ai_addr);
+                failures[n_failures].op  = "listen";
+                failures[n_failures].err = last_errno;
+                n_failures++;
+            }
             close(fd);
             continue;
         }
@@ -109,6 +131,13 @@ bind_passive_sockets(const char *addr, unsigned short port, int *fds, size_t max
     }
 
     freeaddrinfo(res);
+
+    if (count > 0 && n_failures > 0) {
+        for (size_t i = 0; i < n_failures; i++) {
+            fprintf(stderr, "warning: %s failed on %s: %s\n",
+                    failures[i].op, failures[i].addr_str, strerror(failures[i].err));
+        }
+    }
 
     if (count == 0) {
         errno = (last_errno != 0) ? last_errno : EADDRNOTAVAIL;

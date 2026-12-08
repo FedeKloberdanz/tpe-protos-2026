@@ -174,6 +174,32 @@ parse_admin_creds(const char *spec, char *user_out, size_t user_sz,
     return true;
 }
 
+static void
+load_env_cred(const char *env_name, const char *fallback, char *dst, size_t dst_size) {
+    const char *val = getenv(env_name);
+    if (val != NULL) {
+        if (valid_param_token(val, USERS_MAX_LEN) && strlen(val) < dst_size) {
+            snprintf(dst, dst_size, "%s", val);
+            return;
+        }
+        fprintf(stderr,
+                "warning: %s is invalid (expected 1..%d printable non-whitespace chars), "
+                "falling back to default\n",
+                env_name, USERS_MAX_LEN);
+    }
+    snprintf(dst, dst_size, "%s", fallback);
+}
+
+static bool
+is_reply_ok(const char *line) {
+    return strncmp(line, "+OK", 3) == 0 && (line[3] == '\0' || line[3] == ' ');
+}
+
+static bool
+is_reply_err(const char *line) {
+    return strncmp(line, "-ERR", 4) == 0 && (line[4] == '\0' || line[4] == ' ');
+}
+
 ////////////////////////////////////////////////////////////////////
 // I/O de red (manejo de lecturas y escrituras parciales)
 
@@ -255,6 +281,7 @@ send_all(const int fd, const char *data, const size_t len) {
             return false;
         }
         if (n == 0) {
+            errno = EPIPE;
             return false;
         }
         sent += (size_t)n;
@@ -337,6 +364,7 @@ main(int argc, char **argv) {
     char admin_pass[USERS_MAX_LEN + 1];
     snprintf(admin_user, sizeof(admin_user), "%s", DEFAULT_ADMIN_USER);
     snprintf(admin_pass, sizeof(admin_pass), "%s", DEFAULT_ADMIN_PASS);
+    bool creds_from_cli = false;
 
     int ret = 0;
 
@@ -375,6 +403,7 @@ main(int argc, char **argv) {
                     ret = 2;
                     goto cleanup_creds;
                 }
+                creds_from_cli = true;
                 break;
             default:
                 fprintf(stderr, "Try '%s -h' for more information.\n", argv[0]);
@@ -388,6 +417,11 @@ main(int argc, char **argv) {
         fprintf(stderr, "missing command. Try '%s -h' for usage.\n", argv[0]);
         ret = 2;
         goto cleanup_creds;
+    }
+
+    if (!creds_from_cli) {
+        load_env_cred("SOCKS5_ADMIN_USER", DEFAULT_ADMIN_USER, admin_user, sizeof(admin_user));
+        load_env_cred("SOCKS5_ADMIN_PASS", DEFAULT_ADMIN_PASS, admin_pass, sizeof(admin_pass));
     }
 
     char **pos           = argv + optind;
@@ -550,7 +584,7 @@ main(int argc, char **argv) {
         ret = 1;
         goto cleanup_fd;
     }
-    if (strncmp(line, "+OK", 3) != 0) {
+    if (!is_reply_ok(line)) {
         fprintf(stderr, "unexpected server greeting: %s\n", line);
         secure_zero(auth_cmd, sizeof(auth_cmd));
         ret = 1;
@@ -571,13 +605,13 @@ main(int argc, char **argv) {
         ret = 1;
         goto cleanup_fd;
     }
-    if (strncmp(line, "-ERR", 4) == 0) {
+    if (is_reply_err(line)) {
         print_server_err(line);
         send_quit_best_effort(fd, &lr);
         ret = 1;
         goto cleanup_fd;
     }
-    if (strncmp(line, "+OK", 3) != 0) {
+    if (!is_reply_ok(line)) {
         fprintf(stderr, "unexpected AUTH response: %s\n", line);
         ret = 1;
         goto cleanup_fd;
@@ -600,13 +634,13 @@ main(int argc, char **argv) {
         ret = 1;
         goto cleanup_fd;
     }
-    if (strncmp(line, "-ERR", 4) == 0) {
+    if (is_reply_err(line)) {
         print_server_err(line);
         send_quit_best_effort(fd, &lr);
         ret = 1;
         goto cleanup_fd;
     }
-    if (strncmp(line, "+OK", 3) != 0) {
+    if (!is_reply_ok(line)) {
         fprintf(stderr, "unexpected command response: %s\n", line);
         ret = 1;
         goto cleanup_fd;

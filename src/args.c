@@ -45,14 +45,14 @@ user(char* s, struct users* user)
 static void
 version(void)
 {
-    fprintf(stderr, "socks5d version 0.1\n"
+    fprintf(stdout, "socks5d version 0.1\n"
             "ITBA Protocolos de Comunicación 2026/2\n");
 }
 
 static void
 usage(const char* progname)
 {
-    fprintf(stderr,
+    fprintf(stdout,
             "Usage: %s [OPTION]...\n"
             "\n"
             "   -h               Imprime la ayuda y termina.\n"
@@ -131,7 +131,7 @@ parse_args(const int argc, char** argv, struct socks5args* args)
             version();
             exit(0);
         default:
-            fprintf(stderr, "unknown argument %d.\n", c);
+            fprintf(stderr, "Try '%s -h' for more information.\n", argv[0]);
             exit(1);
         }
     }
