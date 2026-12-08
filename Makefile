@@ -1,8 +1,8 @@
 CC           := gcc
 EXTRA_CFLAGS ?=
 CFLAGS       := -std=c11 -D_GNU_SOURCE -Wall -Wextra -pedantic -g -pthread -Isrc $(EXTRA_CFLAGS)
-CHECK_CFLAGS := $(shell pkg-config --cflags check)
-CHECK_LIBS   := $(shell pkg-config --libs check)
+CHECK_CFLAGS = $(shell pkg-config --cflags check)
+CHECK_LIBS   = $(shell pkg-config --libs check)
 
 BUILD_DIR     := build
 TARGET        := socks5d
@@ -92,7 +92,7 @@ $(BUILD_DIR)/request.o: src/request.h src/buffer.h
 $(BUILD_DIR)/request_test.o: src/request.h src/buffer.h src/tests.h
 $(BUILD_DIR)/resolver.o: src/resolver.h src/selector.h
 $(BUILD_DIR)/selector.o: src/selector.h
-$(BUILD_DIR)/socks5ctl.o: src/mgmt_parser.h src/users.h
+$(BUILD_DIR)/socks5ctl.o: src/mgmt_parser.h src/buffer.h src/users.h
 $(BUILD_DIR)/socks5nio.o: src/socks5nio.h src/auth.h src/buffer.h src/config.h src/hello.h src/logger.h src/metrics.h src/netutils.h src/request.h src/resolver.h src/selector.h src/stm.h src/users.h
 $(BUILD_DIR)/stm.o: src/stm.h
 $(BUILD_DIR)/stm_test.o: src/stm.h src/selector.h
