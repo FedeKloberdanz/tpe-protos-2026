@@ -203,11 +203,24 @@ static int idle_fd = -1;
 
 static const struct state_definition client_statbl[ERROR + 1];
 
-void
-socksv5_init(void) {
+static void
+secure_zero(void *ptr, size_t len) {
+    volatile uint8_t *p = ptr;
+    while (len-- > 0) {
+        *p++ = 0;
+    }
+}
+
+static void
+socksv5_ensure_idle_fd(void) {
     if (idle_fd == -1) {
         idle_fd = open("/dev/null", O_RDONLY | O_CLOEXEC);
     }
+}
+
+void
+socksv5_init(void) {
+    socksv5_ensure_idle_fd();
 }
 
 static struct socks5 *
@@ -271,14 +284,20 @@ socks5_release_resources(struct socks5 *s) {
         s->origin_resolution = NULL;
     }
     s->origin_current = NULL;
-    memset(s->username, 0, sizeof(s->username));
+    secure_zero(s->username, sizeof(s->username));
     s->authenticated = false;
+    if (s->raw_buff != NULL && s->raw_buff_size > 0) {
+        secure_zero(s->raw_buff, 2 * s->raw_buff_size);
+    }
     metrics_connection_closed();
 }
 
 /** Realmente libera la memoria del objeto (ya sin recursos de conexión) */
 static void
 socks5_destroy_(struct socks5 *s) {
+    if (s->raw_buff != NULL && s->raw_buff_size > 0) {
+        secure_zero(s->raw_buff, 2 * s->raw_buff_size);
+    }
     free(s->raw_buff);
     free(s);
 }
@@ -360,10 +379,7 @@ socksv5_passive_accept(struct selector_key *key) {
         }
         goto fail;
     }
-    if (idle_fd == -1) {
-        // Recuperar el FD de reserva si previamente no pudo reabrirse
-        idle_fd = open("/dev/null", O_RDONLY | O_CLOEXEC);
-    }
+    socksv5_ensure_idle_fd();
     if (selector_fd_set_nio(client) == -1) {
         goto fail;
     }
@@ -567,6 +583,9 @@ auth_read(struct selector_key *key) {
 
     const enum auth_state st = auth_consume(d->rb, &d->parser, &error);
     if (auth_is_done(st, &error)) {
+        // Limpiar de inmediato los bytes de contraseña ya consumidos en read_buffer
+        buffer_compact(d->rb);
+        secure_zero(d->rb->write, (size_t)(d->rb->limit - d->rb->write));
         if (error) {
             ret = ERROR;
         } else if (SELECTOR_SUCCESS == selector_set_interest_key(key, OP_WRITE)) {
@@ -1197,6 +1216,7 @@ socksv5_close(struct selector_key *key) {
     }
 
     close(key->fd);
+    socksv5_ensure_idle_fd();
 
     if (s->references <= 1) {
         stm_handler_close(&s->stm, key);

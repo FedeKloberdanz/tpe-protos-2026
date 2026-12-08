@@ -90,21 +90,56 @@ const_time_eq(const char *a, const size_t a_len, const char *b, const size_t b_l
     return diff == 0;
 }
 
+static bool
+valid_admin_credential(const char *s, size_t *out_len) {
+    if (s == NULL) {
+        return false;
+    }
+    size_t len = 0;
+    for (const unsigned char *p = (const unsigned char *)s; *p != '\0'; p++) {
+        if (*p <= 0x20 || *p == 0x7F) {
+            return false;
+        }
+        len++;
+        if (len > USERS_MAX_LEN) {
+            return false;
+        }
+    }
+    if (len == 0) {
+        return false;
+    }
+    if (out_len != NULL) {
+        *out_len = len;
+    }
+    return true;
+}
+
 static void
 load_env_credential(const char *env_name, const char *fallback,
                     char *dst, size_t dst_size, size_t *out_len) {
     const char *val = getenv(env_name);
     if (val != NULL) {
-        const size_t len = strnlen(val, dst_size);
-        if (len > 0 && len < dst_size) {
+        size_t len = 0;
+        if (valid_admin_credential(val, &len) && len < dst_size) {
             memcpy(dst, val, len + 1);
             *out_len = len;
             return;
         }
+        fprintf(stderr,
+                "warning: %s is invalid (expected 1..%d printable non-whitespace chars), "
+                "falling back to default\n",
+                env_name, USERS_MAX_LEN);
     }
     const size_t flen = strlen(fallback);
     memcpy(dst, fallback, flen + 1);
     *out_len = flen;
+}
+
+static void
+mgmt_ensure_idle_fd(void) {
+    if (idle_fd == -1) {
+        idle_fd = open("/dev/null", O_RDONLY | O_CLOEXEC);
+    }
 }
 
 void
@@ -113,9 +148,7 @@ mgmt_init(void) {
                         admin_user, sizeof(admin_user), &admin_user_len);
     load_env_credential("SOCKS5_ADMIN_PASS", MGMT_DEFAULT_PASS,
                         admin_pass, sizeof(admin_pass), &admin_pass_len);
-    if (idle_fd == -1) {
-        idle_fd = open("/dev/null", O_RDONLY | O_CLOEXEC);
-    }
+    mgmt_ensure_idle_fd();
 }
 
 void
@@ -462,9 +495,6 @@ mgmt_read_ready(struct selector_key *key) {
         return MGMT_READ;
     }
 
-    const bool had_secret = (!errored && (s->parser.cmd == MGMT_CMD_AUTH ||
-                                          s->parser.cmd == MGMT_CMD_USERS_ADD));
-
     bool ok = false;
     if (errored) {
         if (mgmt_parser_is_fatal(pst)) {
@@ -475,13 +505,12 @@ mgmt_read_ready(struct selector_key *key) {
         ok = execute_command(s);
     }
 
-    /* Limpiar inmediatamente posibles contraseñas parseadas */
+    /* Limpiar inmediatamente posibles contraseñas en parser y cola libre de raw_read */
     mgmt_parser_close(&s->parser);
     mgmt_parser_init(&s->parser);
-    if (had_secret && !buffer_can_read(&s->read_buffer)) {
-        secure_zero(s->raw_read, sizeof(s->raw_read));
-        buffer_reset(&s->read_buffer);
-    }
+    buffer_compact(&s->read_buffer);
+    secure_zero(s->read_buffer.write,
+                (size_t)(s->read_buffer.limit - s->read_buffer.write));
 
     if (!ok) {
         return MGMT_ERROR;
@@ -571,6 +600,7 @@ mgmt_close(struct selector_key *key) {
         s->fd = -1;
     }
     close(key->fd);
+    mgmt_ensure_idle_fd();
     stm_handler_close(&s->stm, key);
     mgmt_session_free(s);
 }
@@ -644,6 +674,7 @@ mgmt_passive_accept(struct selector_key *key) {
         }
         return;
     }
+    mgmt_ensure_idle_fd();
 
     if (selector_fd_set_nio(client) == -1) {
         close(client);
