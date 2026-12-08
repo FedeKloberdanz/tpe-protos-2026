@@ -122,6 +122,8 @@ struct blocking_job {
     fd_selector  s;
     /** file descriptor dueño de la resolucion */
     int fd;
+    /** generación del registro del fd al momento de notificar */
+    uint64_t generation;
 
     /** datos del trabajo provisto por el usuario */
     void *data;
@@ -285,9 +287,10 @@ items_update_pollfd_for_fd(fd_selector s, struct item *item) {
 /**
  * garantizar cierta cantidad de elementos en `fds' y `master_fds'.
  * Se asegura de que `n' sea un número que el selector soporta.
+ * Debe invocarse con `s->resolution_mutex` tomado.
  */
 static selector_status
-ensure_capacity(fd_selector s, const size_t n) {
+ensure_capacity_locked(fd_selector s, const size_t n) {
     selector_status ret = SELECTOR_SUCCESS;
 
     const size_t element_size = sizeof(*s->fds);
@@ -339,6 +342,14 @@ ensure_capacity(fd_selector s, const size_t n) {
         }
     }
 
+    return ret;
+}
+
+static selector_status
+ensure_capacity(fd_selector s, const size_t n) {
+    pthread_mutex_lock(&s->resolution_mutex);
+    const selector_status ret = ensure_capacity_locked(s, n);
+    pthread_mutex_unlock(&s->resolution_mutex);
     return ret;
 }
 
@@ -409,11 +420,13 @@ selector_register(fd_selector        s,
         ret = SELECTOR_IARGS;
         goto finally;
     }
-    // 1. tenemos espacio?
+    // 1. tenemos espacio? (bajo resolution_mutex para sincronizar fds/generation con selector_notify_block)
+    pthread_mutex_lock(&s->resolution_mutex);
     size_t ufd = (size_t)fd;
     if(ufd >= s->fd_size) {
-        ret = ensure_capacity(s, ufd);
+        ret = ensure_capacity_locked(s, ufd);
         if(SELECTOR_SUCCESS != ret) {
+            pthread_mutex_unlock(&s->resolution_mutex);
             goto finally;
         }
     }
@@ -422,6 +435,7 @@ selector_register(fd_selector        s,
     struct item *item = s->fds + ufd;
     if(ITEM_USED(item)) {
         ret = SELECTOR_FDINUSE;
+        pthread_mutex_unlock(&s->resolution_mutex);
         goto finally;
     } else {
         item->fd         = fd;
@@ -436,6 +450,7 @@ selector_register(fd_selector        s,
         }
         items_update_pollfd_for_fd(s, item);
     }
+    pthread_mutex_unlock(&s->resolution_mutex);
 
 finally:
     return ret;
@@ -464,10 +479,11 @@ selector_unregister_fd(fd_selector s,
             .data = item->data,
         };
         item->handler->handle_close(&key);
-        // re-obtener puntero por si handle_close provocó un realloc
-        item = s->fds + fd;
     }
 
+    pthread_mutex_lock(&s->resolution_mutex);
+    // re-obtener puntero por si handle_close provocó un realloc
+    item = s->fds + fd;
     item->interest = OP_NOOP;
     items_update_pollfd_for_fd(s, item);
 
@@ -476,6 +492,7 @@ selector_unregister_fd(fd_selector s,
     if(fd == s->max_fd) {
         s->max_fd = items_max_fd(s);
     }
+    pthread_mutex_unlock(&s->resolution_mutex);
 
 finally:
     return ret;
@@ -592,7 +609,8 @@ handle_block_notifications(fd_selector s) {
     while (j != NULL) {
         if(j->fd >= 0 && (size_t)j->fd < s->fd_size) {
             struct item *item = s->fds + j->fd;
-            if (ITEM_USED(item) && item->handler->handle_block != NULL) {
+            if (ITEM_USED(item) && item->generation == j->generation
+                && item->handler->handle_block != NULL) {
                 key.fd   = item->fd;
                 key.data = item->data;
                 item->handler->handle_block(&key);
@@ -626,9 +644,16 @@ selector_notify_block(fd_selector s,
     job->fd   = fd;
     job->data = NULL;
 
-    // encolamos en el selector los resultados
+    // encolamos en el selector los resultados capturando la generación actual del fd
     pthread_mutex_lock(&s->resolution_mutex);
-    job->next = s->resolution_jobs;
+    if ((size_t)fd >= s->fd_size || !ITEM_USED(s->fds + fd)) {
+        pthread_mutex_unlock(&s->resolution_mutex);
+        free(job);
+        ret = SELECTOR_IARGS;
+        goto finally;
+    }
+    job->generation    = s->fds[fd].generation;
+    job->next          = s->resolution_jobs;
     s->resolution_jobs = job;
     const pthread_t target = s->selector_thread;
     pthread_mutex_unlock(&s->resolution_mutex);
