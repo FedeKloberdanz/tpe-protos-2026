@@ -28,12 +28,12 @@ secure_zero(void *ptr, size_t len) {
 
 static bool
 const_time_eq(const char *a, size_t a_len, const char *b, size_t b_len) {
-    if (a_len != b_len) {
-        return false;
-    }
-    uint8_t diff = 0;
-    for (size_t i = 0; i < a_len; i++) {
-        diff |= (uint8_t)((uint8_t)a[i] ^ (uint8_t)b[i]);
+    const size_t max_len = (a_len > b_len) ? a_len : b_len;
+    uint8_t      diff    = (a_len != b_len) ? 1 : 0;
+    for (size_t i = 0; i < max_len; i++) {
+        const uint8_t ca = (i < a_len) ? (uint8_t)a[i] : 0;
+        const uint8_t cb = (i < b_len) ? (uint8_t)b[i] : 0;
+        diff |= (uint8_t)(ca ^ cb);
     }
     return diff == 0;
 }
@@ -43,8 +43,18 @@ valid_credential(const char *s, size_t *out_len) {
     if (s == NULL) {
         return false;
     }
-    size_t len = strnlen(s, USERS_MAX_LEN + 1);
-    if (len == 0 || len > USERS_MAX_LEN) {
+    size_t len = 0;
+    for (const unsigned char *p = (const unsigned char *)s; *p != '\0'; p++) {
+        if (*p <= 0x20 || *p == 0x7F) {
+            /* Rechaza espacios, CR, LF, tabs y caracteres de control */
+            return false;
+        }
+        len++;
+        if (len > USERS_MAX_LEN) {
+            return false;
+        }
+    }
+    if (len == 0) {
         return false;
     }
     if (out_len != NULL) {
@@ -122,7 +132,7 @@ users_add(const char *username, const char *password) {
 
 enum users_status
 users_remove(const char *username) {
-    if (username == NULL || username[0] == '\0') {
+    if (!valid_credential(username, NULL)) {
         return USERS_INVALID_ARG;
     }
 

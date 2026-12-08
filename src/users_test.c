@@ -55,6 +55,21 @@ START_TEST(test_users_invalid_args) {
     ck_assert_int_eq(users_remove(NULL), USERS_INVALID_ARG);
     ck_assert_int_eq(users_remove(""), USERS_INVALID_ARG);
 
+    // Espacios y caracteres de control rechazados en usuario y contraseña
+    ck_assert_int_eq(users_add("bad user", "pass"), USERS_INVALID_ARG);
+    ck_assert_int_eq(users_add("user", "bad pass"), USERS_INVALID_ARG);
+    ck_assert_int_eq(users_add("bad\ruser", "pass"), USERS_INVALID_ARG);
+    ck_assert_int_eq(users_add("bad\nuser", "pass"), USERS_INVALID_ARG);
+    ck_assert_int_eq(users_add("user", "bad\tpass"), USERS_INVALID_ARG);
+    ck_assert_int_eq(users_add("bad\x7fuser", "pass"), USERS_INVALID_ARG);
+    ck_assert_int_eq(users_remove("bad user"), USERS_INVALID_ARG);
+    ck_assert(!users_validate("bad user", "pass"));
+
+    // Caracteres imprimibles sin espacios (incluyendo '.' y ':') son válidos
+    ck_assert_int_eq(users_add(".dotuser", "pa:ss!"), USERS_OK);
+    ck_assert(users_validate(".dotuser", "pa:ss!"));
+    ck_assert_int_eq(users_remove(".dotuser"), USERS_OK);
+
     // Longitud máxima RFC 1929 = 255 ok, 256 inválida
     char max_ok[USERS_MAX_LEN + 1];
     memset(max_ok, 'a', USERS_MAX_LEN);
