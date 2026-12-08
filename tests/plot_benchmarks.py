@@ -15,6 +15,8 @@ la librería estándar de Python.
 import csv
 import math
 import os
+import shutil
+import subprocess
 import sys
 from typing import Dict, List, Optional, Sequence, Tuple
 from xml.sax.saxutils import escape
@@ -34,6 +36,8 @@ C_GRID = "#e5e7eb"
 C_AXIS = "#374151"
 C_TEXT = "#111827"
 C_MUTED = "#6b7280"
+
+FONT_FAMILY = "DejaVu Sans, Noto Sans, Liberation Sans, Arial, Helvetica, sans-serif"
 
 
 def load_csv(path: str) -> List[Dict[str, str]]:
@@ -198,11 +202,10 @@ class SvgCanvas:
         self.width = width
         self.height = height
         self.els: List[str] = [
-            f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" '
-            f'viewBox="0 0 {width} {height}">',
-            "<style>"
-            "text { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; }"
-            "</style>",
+            '<?xml version="1.0" encoding="UTF-8"?>',
+            f'<svg xmlns="http://www.w3.org/2000/svg" version="1.1" '
+            f'width="{width}" height="{height}" viewBox="0 0 {width} {height}" '
+            f'font-family="{FONT_FAMILY}">',
             f'<rect x="0" y="0" width="{width}" height="{height}" fill="#ffffff"/>',
         ]
 
@@ -264,10 +267,14 @@ class SvgCanvas:
         weight: str = "normal",
         rotate: Optional[float] = None,
     ) -> None:
-        rot = f' transform="rotate({rotate:.1f} {x:.1f} {y:.1f})"' if rotate is not None else ""
+        if rotate is not None:
+            pos_attrs = f'x="0" y="0" transform="translate({x:.1f},{y:.1f}) rotate({rotate:.1f})"'
+        else:
+            pos_attrs = f'x="{x:.1f}" y="{y:.1f}"'
         self.add(
-            f'<text x="{x:.1f}" y="{y:.1f}" font-size="{size}" fill="{fill}" '
-            f'text-anchor="{anchor}" font-weight="{weight}"{rot}>{escape(content)}</text>'
+            f'<text {pos_attrs} font-family="{FONT_FAMILY}" font-style="normal" '
+            f'font-size="{size}" fill="{fill}" text-anchor="{anchor}" '
+            f'font-weight="{weight}">{escape(content)}</text>'
         )
 
     def save(self, path: str) -> None:
@@ -359,7 +366,13 @@ def draw_line_panel(
             if annotate_first_series and s_idx == 0:
                 val = ys[i]
                 lbl = f"{val:.2f}" if val < 10 else f"{val:.0f}"
-                svg.text(xx, yy - 10, lbl, size=9, fill=C_TEXT)
+                if i == 0 and n_x > 1:
+                    tx, anc = xx + 6.0, "start"
+                elif i == n_x - 1 and n_x > 1:
+                    tx, anc = xx - 4.0, "end"
+                else:
+                    tx, anc = xx, "middle"
+                svg.text(tx, yy - 10, lbl, size=9, fill=C_TEXT, anchor=anc)
 
     if annotations:
         first_ys = series[0][1]
@@ -367,9 +380,26 @@ def draw_line_panel(
             xx = x_map(idx)
             yy = y_map(first_ys[idx])
             lines = txt.split("\n")
-            base_y = yy - 10 - (len(lines) - 1) * 11
+            base_y = yy - 12 - (len(lines) - 1) * 11
+            if idx == 0 and n_x > 1:
+                tx, anc = xx + 8.0, "start"
+            elif idx == n_x - 1 and n_x > 1:
+                tx, anc = xx - 6.0, "end"
+            elif idx >= 2 and idx + 1 < n_x and first_ys[idx + 1] > first_ys[idx] * 1.25:
+                tx, anc = xx - 8.0, "end"
+                base_y = yy - 8 - (len(lines) - 1) * 11
+            else:
+                tx, anc = xx, "middle"
             for li, ln in enumerate(lines):
-                svg.text(xx, base_y + li * 11, ln, size=9, fill=col, weight="bold" if col == C_RED else "normal")
+                svg.text(
+                    tx,
+                    base_y + li * 11,
+                    ln,
+                    size=9,
+                    fill=col,
+                    anchor=anc,
+                    weight="bold" if col == C_RED else "normal",
+                )
 
     # Leyenda si hay múltiples series
     if len(series) > 1:
@@ -564,6 +594,21 @@ def generate_with_svg(conc: List[Dict[str, str]], buf: List[Dict[str, str]]) -> 
     return outputs
 
 
+def rasterize_svgs_with_imagemagick(svg_paths: Sequence[str]) -> List[str]:
+    convert_bin = shutil.which("convert")
+    if convert_bin is None:
+        return []
+    png_paths: List[str] = []
+    for svg_path in svg_paths:
+        png_path = os.path.splitext(svg_path)[0] + ".png"
+        subprocess.run(
+            [convert_bin, "-density", "192", svg_path, png_path],
+            check=True,
+        )
+        png_paths.append(png_path)
+    return png_paths
+
+
 def main() -> None:
     conc = load_csv(CONC_CSV)
     buf = load_csv(BUF_CSV)
@@ -574,8 +619,13 @@ def main() -> None:
         backend = "matplotlib (PNG 180 DPI)"
         outputs = generate_with_matplotlib(conc, buf)
     except ImportError:
-        backend = "stdlib SVG"
         outputs = generate_with_svg(conc, buf)
+        pngs = rasterize_svgs_with_imagemagick(outputs)
+        if pngs:
+            backend = "stdlib SVG + ImageMagick PNG (192 DPI)"
+            outputs.extend(pngs)
+        else:
+            backend = "stdlib SVG"
 
     print(f"Gráficos generados con {backend}:")
     for p in outputs:
