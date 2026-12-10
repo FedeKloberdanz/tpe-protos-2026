@@ -1,0 +1,405 @@
+
+
+
+
+Protocolo MNGP/1.0                                         F. Kloberdanz
+Protocolos de Comunicación - ITBA                        8 December 2026
+Intended status: Informational
+Expires: 8 June 2027
+
+
+
+                           Protocolo MNGP/1.0
+                               Revisión 0
+
+Abstract
+
+    Este documento describe el protocolo MNGP/1.0 de monitoreo y gestión
+    orientado a texto que opera sobre TCP. Permite consultar métricas de
+    operación y administrar usuarios y parámetros de configuración de
+    un servidor proxy SOCKSv5 [RFC1928] sin necesidad de reiniciarlo.
+    Se describen los comandos soportados, formatos de respuesta, 
+    reglas de framing y los estados de sesión.
+
+Terminología
+
+   Las palabras clave "DEBE", "NO DEBE", "OBLIGATORIO", "DEBERÁ", "NO
+   DEBERÁ", "DEBERÍA", "NO DEBERÍA", "RECOMENDADO", "PUEDE" y "OPCIONAL"
+   en este documento serán interpretadas como se describe en el RFC 2119
+   [RFC2119].
+
+   CRLF denota la secuencia de octetos 0x0D y 0x0A (\r\n).
+   En los ejemplos, "S:" identifica al servidor y "C:" al cliente.
+
+
+Table of Contents
+
+   1. Transporte, codificación y framing . . . . . . . . . . . . . .   1
+   2. Estados de la sesión . . . . . . . . . . . . . . . . . . . . .   2
+   3. Formato de respuestas y dot-stuffing . . . . . . . . . . . . .   3
+   4. Especificación de comandos . . . . . . . . . . . . . . . . . .   3
+   5. Ejemplo completo de sesión . . . . . . . . . . . . . . . . . .   6
+   6. Consideraciones de seguridad y límites . . . . . . . . . . . .   7
+   7. Normative References . . . . . . . . . . . . . . . . . . . . .   7
+   Author's Address  . . . . . . . . . . . . . . . . . . . . . . . .   7
+
+
+1. Transporte, codificación y framing
+
+   MNGP/1.0 opera sobre una conexión TCP orientada a flujo de octetos
+   codificados en ASCII/UTF-8, escuchando por defecto en el
+   puerto 8080. Cada comando y cada línea de respuesta DEBE terminar 
+   exactamente con la secuencia CRLF (\r\n), una línea de comando 
+   NO DEBE superar los 1024 octetos en total (1022 octetos de contenido
+   más \r\n).
+
+Kloberdanz                     Expires 8 June 2027              [Page 1]
+
+Protocolos de Comunicación - ITBA    Protocolo MNGP/1.0    December 2026
+
+
+   Los tokens están separados por exactamente un espacio (0x20). 
+   NO SE PERMITEN espacios al inicio, al final, dobles espacios ni 
+   caracteres de control (< 0x20 o 0x7F).
+   Los verbos, subcomandos y "on"/"off" son case-insensitive,
+   <usuario> y <contraseña> son case-sensitive.
+   Pipelining: el cliente PUEDE enviar varios comandos seguidos,
+   el servidor los procesará a todos en orden FIFO.
+
+1.1. Errores fatales y no fatales
+   
+   Se consideran errores fatales los que no coincidan con el framing
+   esperado, como Byte nulo (\0), \n sin \r previo, o \r seguido de 
+   algo distinto de \n ("-ERR invalid framing"). También es un 
+   error fatal una línea de más de 1024 octetos ("-ERR line too long").
+   Frente a errores fatales, el servidor responde -ERR, drena y cierra
+   la conexión sin procesar comandos pipelineados si los hubiera.
+
+   Se consideran errores no fatales: línea vacía ("-ERR empty command"), 
+   verbo/subcomando desconocido ("-ERR unknown command"), 
+   sintaxis/argumentos inválidos ("-ERR invalid arguments"), falta de 
+   auth ("-ERR authentication required") o error semántico. 
+   Frente a estos errores el servidor responde con -ERR y 
+   mantiene abierta la sesión.
+
+   Precedencia:
+      1. Se valida el framing
+      2. Se verifica la sintaxis y formato de los argumentos
+      3. Se chequea el estado de la autenticación
+      4. Se valida la semántica
+
+
+2. Estados de la sesión
+
+            [Conexión TCP] --> S: +OK MNGP/1.0 ready
+                                |
+                                v
+                      +-------------------+
+                      |  NO AUTENTICADA   | -- QUIT --> [CERRADA]
+                      +-------------------+
+                                |
+                         AUTH válido
+                                |
+                                v
+                      +-------------------+
+                      |    AUTENTICADA    | -- QUIT --> [CERRADA]
+                      +-------------------+
+
+
+   Al aceptar la conexión TCP, el servidor DEBE enviar el saludo
+   "+OK MNGP/1.0 ready\r\n".
+
+
+
+Kloberdanz                     Expires 8 June 2027              [Page 2]
+
+Protocolos de Comunicación - ITBA    Protocolo MNGP/1.0    December 2026
+
+
+   En el estado no autenticado, solo se permiten AUTH y QUIT, cualquier
+   otro comando lanzará el error "-ERR authentication required". Un AUTH 
+   fallido es un error no fatal ("-ERR invalid credentials"), no se cierra
+   la conexión .
+   En el estado autenticado, se habilitan los comandos METRICS, USERS
+   y CONFIG. Intentar AUTH estando autenticado es un error
+   no fatal ("-ERR already authenticated").
+
+   Las conexiones de MNGP/1.0 NO alteran las métricas del proxy.
+   Ante EOF del cliente, el servidor cierra sin enviar respuesta.
+
+
+3. Formato de respuestas y dot-stuffing
+
+   Existen 2 tipos de respuesta, las de línea única y las multilínea.
+   Las de línea única son los +OK y -ERR, ocupan una sola línea sin línea
+   terminadora (+OK\r\n, +OK <mensaje>\r\n, -ERR <motivo>\r\n).
+   Las multilínea como las de METRICS, USERS LIST y CONFIG GETcomienzan 
+   con "+OK\r\n", seguido de 0 o más líneas y finalizando con una
+   línea terminadora ".\r\n".
+
+   Para que no haya confusiones con el . de la línea terminadora, se
+   realiza "dot-stuffing": al pedir la USERS LIST, el servidor DEBE 
+   colocar un "." extra al comienzo del nombre de un usuario cuyo 
+   nombre comience con ".". A su vez, el cliente DEBE quitar el 
+   primer "." de toda línea que comience con "..". En el caso de un
+   usuario llamado "." (se detecta el fin de bloque), NO SE DEBE
+   quitar el primer y único ".".
+
+   Existe un tope de respuesta de 4MiB, si se supera el servidor
+   descarta la respuesta parcial y envía "-ERR response too large".
+
+4. Especificación de comandos
+
+   Las credenciales <usuario> y <contraseña> DEBEN tener entre 1 y 255 
+   octetos imprimibles sin espacios (0x20) ni controles [RFC1929].
+
+4.1. AUTH <usuario> <contraseña>
+   - Requiere autenticación: No.
+   - Acción: Autentica la sesión para permitir usar los comandos, valida
+      contra las credenciales administrativas del servidor.
+   - Respuestas:
+       +OK authenticated
+       -ERR invalid credentials
+       -ERR already authenticated
+       -ERR invalid arguments
+
+4.2. METRICS
+   - Requiere autenticación: Sí.
+   - Acción: Provee las estadísticas actuales del proxy, usa formato
+      multilínea clave=valor con enteros unsigned de 64 bits.
+
+
+Kloberdanz                     Expires 8 June 2027              [Page 3]
+
+Protocolos de Comunicación - ITBA    Protocolo MNGP/1.0    December 2026
+
+
+   - Claves devueltas (una por línea antes de "."):
+      total_connections=<u64>
+         Cantidad histórica total de conexiones SOCKSv5 aceptadas
+      current_connections=<u64>
+         Cantidad de conexiones SOCKSv5 activas en el momento
+      max_concurrent_connections=<u64>
+         Pico máximo de conexiones SOCKSv5 simultáneas alcanzado
+      bytes_client_to_origin=<u64>
+         Total de bytes transferidos desde clientes hacia orígenes
+      bytes_origin_to_client=<u64>
+         Total de bytes transferidos desde orígenes hacia clientes
+      bytes_transferred=<u64>
+         Total acumulado de bytes transferidos en ambos sentidos
+      connect_success=<u64>
+         Cantidad de conexiones hacia servidores origen exitosas
+      connect_failed=<u64>
+         Cantidad de conexiones hacia servidores origen fallidas
+      log_lines_dropped=<u64>
+         Cantidad de líneas de registro descartadas por saturación
+   - Respuestas:
+      +OK\r\n<clave=valor>\r\n...\r\n.\r\n
+      -ERR authentication required
+      -ERR invalid arguments
+
+4.3. USERS LIST
+   - Requiere autenticación: Sí.
+   - Acción: Lista los usuarios registrados, uno por línea con
+      dot-stuffing.
+   - Si no hay usuarios responde "+OK\r\n.\r\n".
+   - Errores: 
+      -ERR authentication required
+      -ERR invalid arguments
+      -ERR response too large
+      -ERR out of memory
+
+4.4. USERS ADD <usuario> <contraseña>
+   - Requiere autenticación: Sí.
+   - Acción: Da de alta un usuario para SOCKSv5 en el momento, NO
+      hace falta reiniciar el servidor para usar ese usuario.
+   - Respuestas:
+       +OK user added
+       -ERR user already exists
+       -ERR invalid user or password (usuario o contraseña fuera del
+                                       rango de 1..255 octetos)
+       -ERR authentication required
+       -ERR invalid arguments (cantuidad incorrecta de parametros o
+                              caracteres invalidos al parseo)
+       -ERR out of memory
+
+
+
+
+Kloberdanz                     Expires 8 June 2027              [Page 4]
+
+Protocolos de Comunicación - ITBA    Protocolo MNGP/1.0    December 2026
+
+
+4.5. USERS DEL <usuario>
+   - Requiere autenticación: Sí.
+   - Acción: Elimina un usuario existente, las sesiones SOCKSv5 de ese
+      usuario que estén abiertas continúan, pero se rechazarán nuevos
+      accesos.
+   - Respuestas:
+       +OK user deleted
+       -ERR user not found
+       -ERR authentication required
+       -ERR invalid arguments
+       -ERR invalid username
+
+4.6. CONFIG GET
+   - Requiere autenticación: Sí.
+   - Acción: Devuelve la configuración activa en formato multilínea
+   - Claves devueltas:
+       io_buffer_size=<entero en bytes>
+       disectors_enabled=<on|off>
+   - Errores:
+      -ERR authentication required
+      -ERR invalid arguments
+
+4.7. CONFIG SET BUFSIZE <bytes>
+   - Requiere autenticación: Sí.
+   - Acción: Ajusta el tamaño de buffer de I/O para nuevas conexiones
+      dentro del rango [1024, 65536] bytes.
+   - Respuestas:
+       +OK
+       -ERR invalid buffer size  (no numérico, overflow o fuera de rango)
+       -ERR authentication required
+       -ERR invalid arguments
+
+4.8. CONFIG SET DISECTORS <on|off>
+   - Requiere autenticación: Sí.
+   - Acción: Habilita o deshabilita el parámetro de disectores de
+   credenciales. En esta versión queda definido y preparado para futuras
+   extensiones de inspección de tráfico.
+   - Respuestas:
+       +OK
+       -ERR invalid value
+       -ERR authentication required
+       -ERR invalid arguments
+
+4.9. QUIT
+   - Requiere autenticación: No.
+   - Acción: Finaliza ordenadamente la sesión, el servidor responde
+      "+OK bye" y cierra la conexión TCP descartando comandos
+      pipelineado
+   - Errores: -ERR invalid arguments
+
+
+
+
+
+Kloberdanz                     Expires 8 June 2027              [Page 5]
+
+Protocolos de Comunicación - ITBA    Protocolo MNGP/1.0    December 2026
+
+
+5. Ejemplo completo de sesión
+
+   A continuación se muestra una sesión completa de MNGP/1.0. Cada línea
+   intercambiada finaliza con CRLF (\r\n), omitido por legibilidad. Se
+   incluyen un rechazo previo a la autenticación, alta y listado de un
+   usuario con dot-stuffing, modificación de configuración y consulta de
+   métricas.
+
+      [El cliente establece la conexión TCP con el servidor]
+      S: +OK MNGP/1.0 ready
+
+      C: METRICS
+      S: -ERR authentication required
+
+      C: AUTH admin clave_incorrecta
+      S: -ERR invalid credentials
+
+      C: AUTH admin admin
+      S: +OK authenticated
+
+      C: USERS ADD alice secret
+      S: +OK user added
+
+      C: USERS ADD .ops clave123
+      S: +OK user added
+
+      C: USERS LIST
+      S: +OK
+      S: alice
+      S: ..ops
+      S: .
+
+      C: CONFIG SET BUFSIZE 512
+      S: -ERR invalid buffer size
+
+      C: CONFIG SET BUFSIZE 32768
+      S: +OK
+
+      C: CONFIG GET
+      S: +OK
+      S: io_buffer_size=32768
+      S: disectors_enabled=on
+      S: .
+
+      C: METRICS
+      S: +OK
+      S: total_connections=42
+      S: current_connections=3
+      S: max_concurrent_connections=12
+      S: bytes_client_to_origin=1048576
+      S: bytes_origin_to_client=8388608
+
+
+Kloberdanz                     Expires 8 June 2027              [Page 6]
+
+Protocolos de Comunicación - ITBA    Protocolo MNGP/1.0    December 2026
+
+
+      S: bytes_transferred=9437184
+      S: connect_success=40
+      S: connect_failed=2
+      S: log_lines_dropped=0
+      S: .
+
+      C: QUIT
+      S: +OK bye
+      [El servidor cierra la conexión TCP]
+
+6. Consideraciones de seguridad y límites
+
+6.1. Cifrado
+   Las credenciales viajan en texto plano, por lo que se RECOMIENDA 
+   comunicarse únicamente por interfaces locales (loopback) o a
+   través de un túnel cifrado (SSH o TLS).
+
+6.2. Políticas fail-closed
+   Si un proxy opera con autenticación activa y se elimina el último
+   usuario vía USERS DEL, NO DEBE volver a modo abierto sin autenticación.
+
+6.3. Límites de recursos
+   Para evitar el uso descontrolado de memoria, se acotan las líneas de
+   comando a 1024 octetos y las respuestas multilínea a 4MiB.
+
+
+7. Normative References
+
+[RFC1928]   Leech, M., Ganis, M., Lee, Y., Kuris, R., Koblas, D., and
+            L. Jones, "SOCKS Protocol Version 5", RFC 1928, March
+            1996, <http://www.rfc-editor.org/rfc/rfc1928.txt>.
+
+[RFC1929]   Leech, M., "Username/Password Authentication for SOCKS
+            V5", RFC 1929, DOI 10.17487/RFC1929, March 1996,
+            <https://www.rfc-editor.org/info/rfc1929>.
+
+[RFC2119]   Bradner, S., "Key words for use in RFCs to Indicate
+            Requirement Levels", BCP 14, RFC 2119, March 1997,
+            <ftp://ftp.isi.edu/in-notes/rfc2119.txt>.
+
+
+Author's Address
+
+   Instituto Tecnológico de Buenos Aires (ITBA)
+   Federico Kloberdanz
+   fkloberdanz@itba.edu.ar
+
+
+
+
+
+
+
+Kloberdanz                     Expires 8 June 2027              [Page 7]
+
